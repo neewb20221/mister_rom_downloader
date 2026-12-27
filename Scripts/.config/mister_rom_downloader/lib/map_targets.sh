@@ -93,7 +93,7 @@ _dat_find_game_for_rom_name() {
 }
 
 _dat_format_target() {
-  local base="$1" suggest="$2" plat="$3" dir
+  local base="$1" suggest="$2" plat="$3" dir out
   # MiSTer Organize DATs often use games\\Core\\... paths
   suggest="${suggest//\\//}"
   suggest="${suggest#./}"
@@ -102,16 +102,132 @@ _dat_format_target() {
   esac
   if [[ "${suggest}" == */* ]]; then
     dir="$(dirname "${suggest}")"
-    printf '%s/%s\n' "${dir}" "${base}"
+    out="${dir}/${base}"
   elif [[ -n "${suggest}" ]]; then
     if [[ -n "${plat}" ]]; then
-      printf '%s/%s/%s\n' "${plat}" "${suggest}" "${base}"
+      out="${plat}/${suggest}/${base}"
     else
-      printf '%s/%s\n' "${suggest}" "${base}"
+      out="${suggest}/${base}"
     fi
   else
     return 1
   fi
+  # DAT names are untrusted input: reject absolute paths, "..", etc.
+  safe_relpath "${out}" || return 1
+}
+
+# ---------------------------------------------------------------------------
+# Prebuilt DAT index (name -> game path, crc -> game path).
+# Parsing huge DAT XML with grep per candidate is O(files x DAT size); instead
+# scan each DAT once with awk, cache TSV indexes under dats/.idx_*, and grep
+# those small files. Cache is invalidated by DAT size/mtime.
+# ---------------------------------------------------------------------------
+_dat_index_paths() {
+  local dat="$1" base safe
+  base="$(basename "${dat}")"
+  safe="$(printf '%s' "${base}" | tr -c 'A-Za-z0-9._-' '_')"
+  DAT_IDX_NAME="${DATS_DIR}/.idx_${safe}.name.tsv"
+  DAT_IDX_CRC="${DATS_DIR}/.idx_${safe}.crc.tsv"
+  DAT_IDX_STAMP="${DATS_DIR}/.idx_${safe}.stamp"
+}
+
+_dat_index_stamp_of() {
+  local dat="$1"
+  if stat -c '%s %Y' -- "${dat}" 2>/dev/null; then
+    return 0
+  fi
+  ls -ln -- "${dat}" 2>/dev/null | awk '{print $5, $6, $7, $8}'
+}
+
+_dat_index_build() {
+  local dat="$1" name_out="$2" crc_out="$3" tmpn tmpc
+  tmpn="${name_out}.tmp.$$"
+  tmpc="${crc_out}.tmp.$$"
+  rm -f "${tmpn}" "${tmpc}" 2>/dev/null || true
+  LC_ALL=C awk -v crcfile="${tmpc}" '
+    BEGIN { RS="<"; game="" }
+    /^game[ \t]/ || /^machine[ \t]/ {
+      if (match($0, /name="[^"]*"/)) {
+        g = substr($0, RSTART + 6, RLENGTH - 7)
+        gsub(/\\/, "/", g)
+        game = g
+      }
+      next
+    }
+    /^rom[ \t]/ {
+      if (game == "") next
+      if (!match($0, /name="[^"]*"/)) next
+      rom = substr($0, RSTART + 6, RLENGTH - 7)
+      if (rom == "") next
+      crc = ""
+      if (match($0, /crc="[^"]*"/)) {
+        crc = substr($0, RSTART + 5, RLENGTH - 6)
+        crc = tolower(crc)
+      }
+      rl = tolower(rom)
+      g = game
+      gsub(/[\t\r\n]/, " ", rl)
+      gsub(/[\t\r\n]/, " ", g)
+      print "\t" rl "\t" crc "\t" rom "\t" g
+      if (crc != "") print "\t" crc "\t" rom "\t" g > crcfile
+      next
+    }
+  ' "${dat}" > "${tmpn}" || { rm -f "${tmpn}" "${tmpc}" 2>/dev/null || true; return 1; }
+  [[ -s "${tmpn}" ]] || { rm -f "${tmpn}" "${tmpc}" 2>/dev/null || true; return 1; }
+  [[ -f "${tmpc}" ]] || : > "${tmpc}"
+  mv -f "${tmpn}" "${name_out}" || { rm -f "${tmpn}" "${tmpc}" 2>/dev/null || true; return 1; }
+  mv -f "${tmpc}" "${crc_out}" || { rm -f "${tmpc}" 2>/dev/null || true; return 1; }
+  return 0
+}
+
+# 0 when index is present and matches current DAT; builds it otherwise.
+_dat_index_ensure() {
+  local dat="$1" cur
+  _dat_index_paths "${dat}"
+  cur="$(_dat_index_stamp_of "${dat}")"
+  if [[ -n "${cur}" && -s "${DAT_IDX_NAME}" && -f "${DAT_IDX_CRC}" && -f "${DAT_IDX_STAMP}" ]] \
+    && [[ "$(cat "${DAT_IDX_STAMP}" 2>/dev/null || true)" == "${cur}" ]]; then
+    return 0
+  fi
+  _dat_index_build "${dat}" "${DAT_IDX_NAME}" "${DAT_IDX_CRC}" || return 1
+  printf '%s\n' "${cur}" > "${DAT_IDX_STAMP}.tmp.$$" \
+    && mv -f "${DAT_IDX_STAMP}.tmp.$$" "${DAT_IDX_STAMP}" 2>/dev/null || return 1
+  return 0
+}
+
+# Print game path for a rom/archive basename using the cached index.
+_dat_index_find_name() {
+  local dat="$1" rom_name="$2" base low stem lowstem line game ext
+  _dat_index_ensure "${dat}" || return 1
+  base="${rom_name##*/}"
+  low="${base,,}"
+
+  line="$(grep -m1 -F -- $'\t'"${low}"$'\t' "${DAT_IDX_NAME}" 2>/dev/null || true)"
+  if [[ -z "${line}" ]]; then
+    ext="${low##*.}"
+    if [[ "${low}" == *.* && "${ext}" != "${low}" ]]; then
+      case "${ext}" in
+        zip|7z|rar|gz|xz|zst|tgz)
+          lowstem="${low%.*}"
+          line="$(grep -m1 -F -- $'\t'"${lowstem}." "${DAT_IDX_NAME}" 2>/dev/null || true)"
+          [[ -z "${line}" ]] && line="$(grep -m1 -F -- $'\t'"${lowstem}"$'\t' "${DAT_IDX_NAME}" 2>/dev/null || true)"
+          ;;
+      esac
+    fi
+  fi
+  [[ -n "${line}" ]] || return 1
+  game="$(printf '%s\n' "${line}" | cut -f5-)"
+  [[ -n "${game}" ]] || return 1
+  printf '%s\n' "${game}"
+}
+
+# Print crc + rom name + game path for a CRC using the cached index.
+_dat_index_find_crc() {
+  local dat="$1" crc="$2" line
+  _dat_index_ensure "${dat}" || return 1
+  line="$(grep -m1 -F -- $'\t'"${crc}"$'\t' "${DAT_IDX_CRC}" 2>/dev/null || true)"
+  [[ -n "${line}" ]] || return 1
+  printf '%s\n' "${line#?}"
 }
 
 # Look up basename in enabled DAT files. Prints relative path under games/.
@@ -134,11 +250,14 @@ dat_suggest_for_basename() {
 
   for dat in "${dats[@]}"; do
     [[ -f "${dat}" ]] || continue
-    suggest="$(_dat_find_game_for_rom_name "${dat}" "${base}" || true)"
+    if _dat_index_ensure "${dat}" 2>/dev/null; then
+      suggest="$(_dat_index_find_name "${dat}" "${base}" 2>/dev/null || true)"
+    else
+      suggest="$(_dat_find_game_for_rom_name "${dat}" "${base}" || true)"
+    fi
     [[ -n "${suggest}" ]] || continue
     plat="$(dat_platform_hint "${dat}")"
-    _dat_format_target "${base}" "${suggest}" "${plat}"
-    return 0
+    _dat_format_target "${base}" "${suggest}" "${plat}" && return 0
   done
   return 1
 }
@@ -195,20 +314,31 @@ dat_suggest_by_crc() {
   fi
   [[ ${#dats[@]} -gt 0 ]] || return 1
 
+  local hit
   for dat in "${dats[@]}"; do
     [[ -f "${dat}" ]] || continue
-    ln="$(grep -i -n -m1 -E "crc=\"${crc}\"" "${dat}" 2>/dev/null | cut -d: -f1 || true)"
-    [[ -n "${ln}" ]] || continue
-    rom_name="$(sed -n "${ln}p" "${dat}" | sed -nE 's/.*name="([^"]+)".*/\1/p' | head -n1)"
-    suggest="$(_dat_game_name_near_line "${dat}" "${ln}" || true)"
+    rom_name=""
+    suggest=""
+    if _dat_index_ensure "${dat}" 2>/dev/null; then
+      hit="$(_dat_index_find_crc "${dat}" "${crc}" 2>/dev/null || true)"
+      if [[ -n "${hit}" ]]; then
+        rom_name="$(printf '%s\n' "${hit}" | cut -f2)"
+        suggest="$(printf '%s\n' "${hit}" | cut -f3-)"
+      fi
+    else
+      # Fallback for environments where the awk index cannot be built.
+      ln="$(grep -i -n -m1 -E "crc=\"${crc}\"" "${dat}" 2>/dev/null | cut -d: -f1 || true)"
+      [[ -n "${ln}" ]] || continue
+      rom_name="$(sed -n "${ln}p" "${dat}" | sed -nE 's/.*name="([^"]+)".*/\1/p' | head -n1)"
+      suggest="$(_dat_game_name_near_line "${dat}" "${ln}" || true)"
+    fi
     if [[ "${rom_name}" == *[\\/]* ]]; then
       suggest="${rom_name}"
     fi
     [[ -n "${suggest}" ]] || continue
     [[ -n "${base}" ]] || base="$(basename "${rom_name}")"
     plat="$(dat_platform_hint "${dat}")"
-    _dat_format_target "${base}" "${suggest}" "${plat}"
-    return 0
+    _dat_format_target "${base}" "${suggest}" "${plat}" && return 0
   done
   return 1
 }
@@ -284,18 +414,50 @@ _archive_dir_bytes() {
   printf '%s' "$((n * 1024))"
 }
 
+# Reject zip entries that would escape dest_dir on extract (zip-slip) or use
+# absolute paths / backslashes. Returns 1 if unsafe, 0 if ok/unknown.
+_archive_zip_entries_safe() {
+  local file="$1" listing e
+  listing="$(unzip -Z -1 "${file}" 2>/dev/null || true)"
+  [[ -n "${listing}" ]] || return 0
+  while IFS= read -r e; do
+    [[ -n "${e}" ]] || continue
+    e="${e#./}"
+    case "${e}" in
+      /*|*\\*) return 1 ;;
+    esac
+    case "/${e}/" in
+      */../*) return 1 ;;
+    esac
+  done <<< "${listing}"
+  return 0
+}
+
 # Run unzip with download-style byte progress (size / speed / ETA). Cancel = Esc/B.
 # Returns 0 ok, 1 fail, 2 cancelled.
 _archive_unzip_with_progress() {
   local file="$1" dest_dir="$2" label="$3"
   local total got prev_got=0 speed_ema=0 eta=0 poll_n=0 pid rc=0 instant
-  local use_ui=0
+  local use_ui=0 created_dest=0 msg
+
+  if ! _archive_zip_entries_safe "${file}"; then
+    ui_msgbox "Extract" "Refusing archive with unsafe paths (absolute or ..):"$'\n'"${label}"
+    return 1
+  fi
 
   total="$(_archive_zip_uncompressed_bytes "${file}")"
   (( total < 1 )) && total=1
 
   if [[ "$(type -t ui_dl_progress_paint 2>/dev/null)" == "function" ]]; then
     use_ui=1
+  fi
+
+  if [[ ! -d "${dest_dir}" ]]; then
+    if ! mkdir -p "${dest_dir}" 2>/dev/null; then
+      ui_msgbox "Extract" "Cannot create directory:"$'\n'"${dest_dir}"
+      return 1
+    fi
+    created_dest=1
   fi
 
   unzip -o "${file}" -d "${dest_dir}" >/dev/null 2>&1 &
@@ -305,6 +467,10 @@ _archive_unzip_with_progress() {
     if (( use_ui )) && ui_user_wants_abort 2>/dev/null; then
       kill "${pid}" 2>/dev/null || true
       wait "${pid}" 2>/dev/null || true
+      # Clean up half-extracted output when we created the directory.
+      if (( created_dest )); then
+        rm -rf "${dest_dir}" 2>/dev/null || true
+      fi
       (( use_ui )) && ui_progress_done
       return 2
     fi
@@ -338,6 +504,15 @@ _archive_unzip_with_progress() {
   done
   wait "${pid}" || rc=$?
 
+  if (( rc != 0 )); then
+    if (( created_dest )); then
+      rm -rf "${dest_dir}" 2>/dev/null || true
+    fi
+    if (( use_ui )); then
+      ui_progress_done
+    fi
+    return 1
+  fi
   got="$(_archive_dir_bytes "${dest_dir}")"
   [[ "${got}" =~ ^[0-9]+$ ]] || got=0
   (( got > total )) && total="${got}"
@@ -347,14 +522,13 @@ _archive_unzip_with_progress() {
     ui_progress_done
     ui_drain_keys 2>/dev/null || true
   fi
-  (( rc == 0 )) && return 0
-  return 1
+  return 0
 }
 
 # After Place: offer extract for CD/VHD zips into games/<core>/<stem>/, then delete zip.
 # Returns 0 if handled (asked / extracted / skipped with message), 1 if not applicable.
 offer_extract_placed_archive() {
-  local file="$1" base stem dest_dir msg rc
+  local file="$1" base stem dest_dir msg rc unf_bytes
   [[ -f "${file}" ]] || return 1
   archive_needs_extract_for_mister "${file}" || return 1
 
@@ -378,7 +552,13 @@ offer_extract_placed_archive() {
     return 0
   fi
 
-  mkdir -p "${dest_dir}" 2>/dev/null || true
+  unf_bytes="$(_archive_zip_uncompressed_bytes "${file}")"
+  if ! require_free_space "$(dirname "${file}")" "${unf_bytes}"; then
+    ui_msgbox "Extract" \
+      "Not enough free space to extract."$'\n'"Need ~$((unf_bytes / 1048576)) MiB, have $((SPACE_HAVE / 1048576)) MiB."$'\n\n'"Zip kept:"$'\n'"${file}"
+    return 0
+  fi
+
   _archive_unzip_with_progress "${file}" "${dest_dir}" "${base}"
   rc=$?
   case "${rc}" in
@@ -389,7 +569,7 @@ offer_extract_placed_archive() {
       ;;
     2)
       ui_msgbox "Extract" \
-        "Cancelled - zip kept."$'\n'"${file}"$'\n'"Partial files may remain in:"$'\n'"${dest_dir}/"
+        "Cancelled - zip kept."$'\n'"${file}"
       ;;
     *)
       ui_msgbox "Extract" \
@@ -404,7 +584,7 @@ offer_extract_placed_archive() {
 resolve_download_target() {
   local path="$1"
   local base ext core suggested
-  base="$(basename "${path}")"
+  base="$(safe_basename "${path}")"
   RESOLVE_TARGET=""
   RESOLVE_SOURCE=""
   RESOLVE_ABS=""
@@ -422,6 +602,10 @@ resolve_download_target() {
       RESOLVE_TARGET="_Inbox/${base}"
       RESOLVE_SOURCE="inbox"
     fi
+  fi
+  if ! RESOLVE_TARGET="$(safe_relpath "${RESOLVE_TARGET}" 2>/dev/null)"; then
+    RESOLVE_TARGET="_Inbox/${base}"
+    RESOLVE_SOURCE="inbox"
   fi
   RESOLVE_ABS="${GAMES_ROOT}/${RESOLVE_TARGET}"
   printf '%s\n' "${RESOLVE_TARGET}"
@@ -479,6 +663,10 @@ map_queue() {
     else
       warn "no DAT/ext hit for ${base}"
       target="$(manual_core_for "${path}")"
+    fi
+    if ! target="$(safe_relpath "${target}" 2>/dev/null)"; then
+      warn "unsafe target for ${path}: ${target}"
+      target=""
     fi
     printf '%s\t%s\t%s\t%s\t%s\n' "${hash}" "${idx}" "${size}" "${path}" "${target}" >> "${tmp}"
   done < "${QUEUE_FILE}"

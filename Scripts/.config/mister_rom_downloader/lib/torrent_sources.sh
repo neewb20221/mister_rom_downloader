@@ -51,7 +51,7 @@ load_source_list() {
     [[ "${base}" == README.md ]] && continue
     case "${base}" in
       *.magnet|*.MAGNET|*.txt|*.TXT) typ=torrent ;;
-      *.torrent|*.TORRENT) typ=file ;;
+      *.torrent|*.TORRENT) typ="file" ;;
       *) continue ;;
     esac
     if [[ -n "${SRC_EN_MAP[${base}]+x}" ]]; then

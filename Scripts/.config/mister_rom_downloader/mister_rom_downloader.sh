@@ -111,6 +111,15 @@ main_menu() {
   return 0
 }
 
+# Single instance: concurrent runs would corrupt catalog/config and fight over aria2.
+if ! app_lock_acquire; then
+  _owner="$(cat "${APP_LOCK_DIR}/pid" 2>/dev/null | tr -d '[:space:]' || true)"
+  echo "MiSTer ROM downloader is already running (pid ${_owner:-unknown})."
+  echo "If no instance is running, remove ${APP_LOCK_DIR} and retry."
+  exit 1
+fi
+trap 'app_lock_release' EXIT
+
 ui_init
 while main_menu; do
   :

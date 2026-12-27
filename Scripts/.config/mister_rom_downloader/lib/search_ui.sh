@@ -824,14 +824,14 @@ _search_paint_row() {
 # Enter on file: download first, then CRC/name suggest, ask where to place
 search_download_selected() {
   local vref="$1"
-  local hash idx size path target src_label msg rc src base suggested crc
+  local hash idx size path target src_label msg rc src base suggested crc dest
   (( vref < 0 )) && return 0
   (( vref >= ${#SEARCH_FILE_HASH[@]} )) && return 0
   hash="${SEARCH_FILE_HASH[vref]}"
   idx="${SEARCH_FILE_IDX[vref]}"
   size="${SEARCH_FILE_SIZE[vref]}"
   path="${SEARCH_FILE_PATH[vref]}"
-  base="$(basename "${path}")"
+  base="$(safe_basename "${path}")"
 
   if ! ui_okcancel "Download" "Download file?"$'\n'"${base}"; then
     return 0
@@ -842,26 +842,26 @@ search_download_selected() {
   rc=$?
   case "${rc}" in
     2)
-      # download_one_rom already deleted partials
-      ui_msgbox "Download" "Cancelled - file discarded."
+      # Partial data + *.aria2 control file are kept in inbox for resume.
+      ui_msgbox "Download" "Cancelled - partial data kept in inbox for resume."
       return 0
       ;;
     0) ;;
     *)
-      _dl_discard_work "${hash}" "${path}"
-      # Stub/missing meta is the usual cause after catalog-only sync
+      # Keep partials for resume; only drop empty work artifacts.
       if [[ -f "${META_DIR}/${hash}.torrent" ]] \
         && head -c 200 "${META_DIR}/${hash}.torrent" 2>/dev/null | grep -q 'dynamic metainfo'; then
+        _dl_discard_work "${hash}" "${path}"
         ui_msgbox "Download" "No usable torrent metadata for this pack."$'\n'"Update Metadata / sync meta, then retry."
       else
-        ui_msgbox "Download" "Failed. Check inbox/download.log"
+        local fail_msg="${DL_LAST_ERROR:-Failed. Check inbox/download.log}"
+        ui_msgbox "Download" "${fail_msg}"
       fi
       return 0
       ;;
   esac
   src="${DOWNLOAD_LAST_SRC:-}"
   if [[ -z "${src}" || ! -f "${src}" ]]; then
-    _dl_discard_work "${hash}" "${path}"
     ui_msgbox "Download" "Downloaded file not found."
     return 0
   fi
@@ -876,11 +876,18 @@ search_download_selected() {
     [[ -n "${suggested}" ]] && src_label="DAT CRC (zip)"
   fi
   if [[ -z "${suggested}" ]] && command -v python3 >/dev/null 2>&1; then
+    # Stream in chunks: images can be multiple GB and MiSTer has little RAM.
     crc="$(python3 - "${src}" <<'PY'
 import sys, zlib
 try:
-    data = open(sys.argv[1], "rb").read()
-    print("%08x" % (zlib.crc32(data) & 0xffffffff))
+    z = 0
+    with open(sys.argv[1], "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            z = zlib.crc32(chunk, z)
+    print("%08x" % (z & 0xffffffff))
 except Exception:
     pass
 PY
@@ -900,9 +907,17 @@ PY
     esac
   fi
   target="${suggested:-_Inbox/${base}}"
+  if ! target="$(safe_relpath "${target}")"; then
+    ui_msgbox "Download" "Refusing unsafe target path:"$'\n'"${target}"
+    return 0
+  fi
+  dest="$(safe_under_root "${GAMES_ROOT}" "${target}")" || {
+    ui_msgbox "Download" "Refusing unsafe target path:"$'\n'"${target}"
+    return 0
+  }
 
   msg="File: ${base}"
-  msg+=$'\n'"Save to: ${GAMES_ROOT}/${target}"
+  msg+=$'\n'"Save to: ${dest}"
   msg+=$'\n'"Match: ${src_label}"
   if ! ui_okcancel "Place File" "${msg}"; then
     rm -f "${src}" 2>/dev/null || true
@@ -912,17 +927,35 @@ PY
     return 0
   fi
 
-  mkdir -p "$(dirname "${GAMES_ROOT}/${target}")"
-  if mv -f "${src}" "${GAMES_ROOT}/${target}"; then
+  if [[ -f "${dest}" ]]; then
+    if files_identical "${src}" "${dest}"; then
+      rm -f "${src}" 2>/dev/null || true
+      _dl_discard_work "${hash}" ""
+      DOWNLOAD_LAST_SRC=""
+      ui_msgbox "Download" "Already present (identical):"$'\n'"${dest}"
+      return 0
+    fi
+    if ! ui_okcancel "Overwrite" "File already exists and differs:"$'\n'"${dest}"$'\n\n'"Replace it? (old file kept as .bak)"; then
+      rm -f "${src}" 2>/dev/null || true
+      _dl_discard_work "${hash}" "${path}"
+      DOWNLOAD_LAST_SRC=""
+      ui_msgbox "Download" "Kept existing file."$'\n'"Moved copy discarded."
+      return 0
+    fi
+  fi
+
+  mkdir -p "$(dirname "${dest}")"
+  [[ -f "${dest}" ]] && mv -f "${dest}" "${dest}.bak" 2>/dev/null || true
+  if mv -f "${src}" "${dest}"; then
     # Clear empty work dir after successful place
     _dl_discard_work "${hash}" ""
     DOWNLOAD_LAST_SRC=""
     # CD/VHD zips: offer extract into per-game folder (MiSTer docs); cart/arcade zip kept
-    if ! offer_extract_placed_archive "${GAMES_ROOT}/${target}"; then
-      ui_msgbox "Download" "Saved:"$'\n'"${GAMES_ROOT}/${target}"
+    if ! offer_extract_placed_archive "${dest}"; then
+      ui_msgbox "Download" "Saved:"$'\n'"${dest}"
     fi
   else
-    ui_msgbox "Download" "Failed to move to:"$'\n'"${GAMES_ROOT}/${target}"
+    ui_msgbox "Download" "Failed to move to:"$'\n'"${dest}"
   fi
 }
 

@@ -107,21 +107,27 @@ _catalog_phase_label() {
 # Rebuild all.tsv from per-hash shards (skips empty / header-only safely).
 # Return 0 ok, 2 cancelled.
 rebuild_all_tsv_from_shards() {
-  local out="${CATALOG_DIR}/all.tsv" tsv base pid wr
+  local out="${CATALOG_DIR}/all.tsv" tmp="${CATALOG_DIR}/.all.tsv.tmp.$$"
+  local tsv base pid wr
   local -a shards=()
   local total cur=0 use_ui=0
   ensure_dirs
   shopt -s nullglob
   for tsv in "${CATALOG_DIR}"/*.tsv; do
     base="${tsv##*/}"
-    [[ "${base}" == "all.tsv" ]] && continue
+    [[ "${base}" == "all.tsv" || "${base}" == .all.tsv.tmp.* ]] && continue
     [[ -s "${tsv}" ]] || continue
     shards+=("${tsv}")
   done
   total=${#shards[@]}
   [[ "${UI_ACTIVE:-0}" == "1" ]] && use_ui=1
 
-  printf '%s\n' "${CATALOG_HEADER}" > "${out}"
+  # Build into a temp file, then atomically replace all.tsv; an interrupted
+  # rebuild must never leave a truncated/partial search catalog behind.
+  if ! printf '%s\n' "${CATALOG_HEADER}" > "${tmp}"; then
+    rm -f "${tmp}" 2>/dev/null || true
+    return 1
+  fi
   for tsv in "${shards[@]}"; do
     cur=$((cur + 1))
     base="${tsv##*/}"
@@ -133,16 +139,29 @@ rebuild_all_tsv_from_shards() {
         _catalog_phase_label "Merging ${cur}/${total}: ${base}"
       fi
       if ui_user_wants_abort; then
+        rm -f "${tmp}" 2>/dev/null || true
         return 2
       fi
     fi
     # Large shards: append in background so Esc/B still works
-    tail -n +2 "${tsv}" >> "${out}" &
+    tail -n +2 "${tsv}" >> "${tmp}" &
     pid=$!
     _catalog_wait_bg "${pid}"
     wr=$?
-    (( wr == 2 )) && return 2
+    if (( wr == 2 )); then
+      rm -f "${tmp}" 2>/dev/null || true
+      return 2
+    fi
+    if (( wr != 0 )); then
+      warn "failed merging catalog shard ${base}"
+      rm -f "${tmp}" 2>/dev/null || true
+      return 1
+    fi
   done
+  if ! mv -f "${tmp}" "${out}"; then
+    rm -f "${tmp}" 2>/dev/null || true
+    return 1
+  fi
   return 0
 }
 
@@ -154,8 +173,10 @@ catalog_one() {
   out="${CATALOG_DIR}/${hash}.tsv"
   raw="${CATALOG_DIR}/${hash}.show.txt"
 
-  # Incremental sync: keep existing shard, do not re-run aria2 --show-files
-  if [[ "${CATALOG_SKIP_EXISTING:-0}" == "1" && -s "${out}" ]]; then
+  # Incremental sync: keep existing shard, do not re-run aria2 --show-files.
+  # Shards are written atomically, so any non-empty shard is complete.
+  if [[ "${CATALOG_SKIP_EXISTING:-0}" == "1" && -s "${out}" ]] \
+    && grep -q "^${hash}"$'\t' "${out}" 2>/dev/null; then
     log "catalog exists: ${out}"
     return 0
   fi
@@ -169,33 +190,36 @@ catalog_one() {
 
   # awk parse of huge --show-files can take minutes — must stay abortable
   _catalog_phase_label "Parsing ${base}"
-  rm -f "${out}" "${out}.body"
+  local body="${out}.body.$$" tmp="${out}.tmp.$$"
+  rm -f "${body}" "${tmp}"
   # Background the awk process itself (not a bash function) so kill stops it
-  awk -v hash="${hash}" "${CATALOG_PARSE_AWK}" "${raw}" > "${out}.body" &
+  awk -v hash="${hash}" "${CATALOG_PARSE_AWK}" "${raw}" > "${body}" &
   pid=$!
   _catalog_wait_bg "${pid}"
   wr=$?
   if (( wr == 2 )); then
-    rm -f "${out}" "${out}.body"
+    rm -f "${body}" "${tmp}" 2>/dev/null || true
     return 2
   fi
-  if (( wr != 0 )) || [[ ! -s "${out}.body" ]]; then
-    rm -f "${out}" "${out}.body" "${CATALOG_DIR}/${hash}.cnt"
+  if (( wr != 0 )) || [[ ! -s "${body}" ]]; then
+    rm -f "${body}" "${tmp}" "${CATALOG_DIR}/${hash}.cnt" 2>/dev/null || true
     return 1
   fi
   local count
-  count="$(wc -l < "${out}.body" | tr -d '[:space:]')"
+  count="$(wc -l < "${body}" | tr -d '[:space:]')"
   [[ "${count}" =~ ^[0-9]+$ ]] || count=0
   {
     printf '%s\n' "${CATALOG_HEADER}"
-    cat "${out}.body"
-  } > "${out}"
-  rm -f "${out}.body"
-  printf '%s\n' "${count}" > "${CATALOG_DIR}/${hash}.cnt"
+    cat "${body}"
+  } > "${tmp}" || { rm -f "${body}" "${tmp}" 2>/dev/null || true; return 1; }
+  rm -f "${body}" 2>/dev/null || true
+  mv -f "${tmp}" "${out}" || { rm -f "${tmp}" 2>/dev/null || true; return 1; }
+  printf '%s\n' "${count}" > "${CATALOG_DIR}/${hash}.cnt.tmp.$$" \
+    && mv -f "${CATALOG_DIR}/${hash}.cnt.tmp.$$" "${CATALOG_DIR}/${hash}.cnt"
   log "catalog ${out} (${count} files)"
 
-  # build_all starts with empty all.tsv ? just append (no O(n?) rewrite).
-  # Incremental path sets CATALOG_NO_ALL_APPEND=1 and rebuilds all.tsv once.
+  # Incremental/full builds append to a temp all.tsv list and rebuild it once
+  # atomically; CATALOG_NO_ALL_APPEND=1 is set by both build_all and sync.
   if [[ "${CATALOG_NO_ALL_APPEND:-0}" != "1" ]]; then
     _catalog_phase_label "Appending ${base}"
     if [[ -f "${CATALOG_DIR}/all.tsv" ]]; then
@@ -304,7 +328,7 @@ rebuild_folders_idx() {
   done
 
   if [[ ! -s "${tmp}" ]]; then
-    : > "${out}"
+    : > "${out}.tmp.$$" && mv -f "${out}.tmp.$$" "${out}" || rm -f "${out}.tmp.$$" 2>/dev/null || true
     rm -f "${tmp}"
     log "folders index: ${out} (0 torrents)"
     return 0
@@ -337,22 +361,47 @@ build_all() {
   need_aria2 || return 1
   ensure_dirs
   shopt -s nullglob
-  local torrents=("${META_DIR}"/*.torrent)
+  local -a torrents=()
+  local f base
+  for f in "${META_DIR}"/*.torrent; do
+    [[ -f "${f}" ]] || continue
+    # Skip incomplete stubs, same as reindex_catalog_force.
+    if [[ "$(type -t torrent_meta_usable 2>/dev/null)" == "function" ]]; then
+      torrent_meta_usable "${f}" || continue
+    else
+      grep -aq '4:info' "${f}" 2>/dev/null || continue
+      grep -aq '6:pieces' "${f}" 2>/dev/null || continue
+    fi
+    torrents+=("${f}")
+  done
   local total cur t rc use_ui=0 name
   if [[ ${#torrents[@]} -eq 0 ]]; then
-    warn "no .torrent in ${META_DIR}; run fetch meta first"
+    warn "no usable .torrent in ${META_DIR}; run fetch meta first"
     return 1
   fi
+
+  # Drop orphan shards (no matching .torrent) and leftover temp files.
+  for f in "${CATALOG_DIR}"/*.tsv; do
+    base="${f##*/}"
+    [[ "${base}" == "all.tsv" ]] && continue
+    base="${base%.tsv}"
+    if [[ ! -f "${META_DIR}/${base}.torrent" ]]; then
+      rm -f "${f}" "${CATALOG_DIR}/${base}.cnt" "${CATALOG_DIR}/${base}.show.txt" 2>/dev/null || true
+    fi
+  done
+  rm -f "${CATALOG_DIR}"/*.tmp.* "${CATALOG_DIR}"/*.body.* 2>/dev/null || true
 
   [[ "${UI_ACTIVE:-0}" == "1" ]] && use_ui=1
   total=${#torrents[@]}
   cur=0
-  printf '%s\n' "${CATALOG_HEADER}" > "${CATALOG_DIR}/all.tsv"
+  # all.tsv is rebuilt atomically from shards after indexing (never appended).
+  CATALOG_NO_ALL_APPEND=1
   # Fresh progress dialog for catalog stage
   UI_PROGRESS_ACTIVE=0
 
   for t in "${torrents[@]}"; do
     if (( use_ui )) && ui_user_wants_abort; then
+      unset CATALOG_NO_ALL_APPEND
       ui_progress_done
       return 2
     fi
@@ -366,11 +415,28 @@ build_all() {
     catalog_one "${t}"
     rc=$?
     if (( rc == 2 )); then
+      unset CATALOG_NO_ALL_APPEND
       (( use_ui )) && ui_progress_done
       return 2
     fi
     (( rc != 0 )) && warn "catalog failed: ${t}"
   done
+  unset CATALOG_NO_ALL_APPEND
+
+  if (( use_ui )); then
+    ui_progress_paint "Build Catalog" "${total}" "${total}" "Merging catalog shards..."
+  fi
+  rebuild_all_tsv_from_shards
+  rc=$?
+  if (( rc == 2 )); then
+    (( use_ui )) && ui_progress_done
+    return 2
+  fi
+  if (( rc != 0 )); then
+    warn "failed to merge catalog shards"
+    (( use_ui )) && ui_progress_done
+    return 1
+  fi
 
   log "global catalog: ${CATALOG_DIR}/all.tsv (${total} torrent(s))"
   if (( use_ui )); then

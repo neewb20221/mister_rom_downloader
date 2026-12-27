@@ -23,7 +23,53 @@ clear_meta_torrent_cache() {
 
 write_empty_catalog() {
   ensure_dirs
-  printf '%s\n' "${CATALOG_HEADER}" > "${CATALOG_DIR}/all.tsv"
+  printf '%s\n' "${CATALOG_HEADER}" > "${CATALOG_DIR}/all.tsv.tmp" \
+    && mv -f "${CATALOG_DIR}/all.tsv.tmp" "${CATALOG_DIR}/all.tsv"
+}
+
+# Full refresh is transactional: current meta/catalog are moved aside first,
+# and restored if the refresh fails or is cancelled (power/network loss safe).
+_meta_refresh_backup() {
+  local bdir="${APP_DIR}/.refresh_backup" f
+  rm -rf "${bdir}" 2>/dev/null || true
+  mkdir -p "${bdir}/meta" "${bdir}/catalog" 2>/dev/null || return 1
+  shopt -s nullglob
+  for f in "${META_DIR}"/*.torrent "${META_DIR}"/.http_meta_*; do
+    [[ -f "${f}" ]] && mv -f "${f}" "${bdir}/meta/" 2>/dev/null || true
+  done
+  for f in "${CATALOG_DIR}"/*.tsv "${CATALOG_DIR}"/*.cnt "${CATALOG_DIR}"/*.show.txt "${CATALOG_DIR}/folders.idx"; do
+    [[ -f "${f}" ]] && mv -f "${f}" "${bdir}/catalog/" 2>/dev/null || true
+  done
+  printf '%s\n' "${bdir}"
+}
+
+_meta_refresh_restore() {
+  local bdir="${1:-}" f
+  [[ -n "${bdir}" && -d "${bdir}" ]] || return 0
+  shopt -s nullglob
+  for f in "${META_DIR}"/*.torrent "${META_DIR}"/.http_meta_*; do
+    [[ -f "${f}" ]] && rm -f "${f}" 2>/dev/null || true
+  done
+  for f in "${CATALOG_DIR}"/*.tsv "${CATALOG_DIR}"/*.cnt "${CATALOG_DIR}"/*.show.txt "${CATALOG_DIR}/folders.idx"; do
+    [[ -f "${f}" ]] && rm -f "${f}" 2>/dev/null || true
+  done
+  if [[ -d "${bdir}/meta" ]]; then
+    for f in "${bdir}/meta"/*; do
+      [[ -f "${f}" ]] && mv -f "${f}" "${META_DIR}/" 2>/dev/null || true
+    done
+  fi
+  if [[ -d "${bdir}/catalog" ]]; then
+    for f in "${bdir}/catalog"/*; do
+      [[ -f "${f}" ]] && mv -f "${f}" "${CATALOG_DIR}/" 2>/dev/null || true
+    done
+  fi
+  rm -rf "${bdir}" 2>/dev/null || true
+}
+
+_meta_refresh_commit() {
+  local bdir="${1:-}"
+  [[ -n "${bdir}" && -d "${bdir}" ]] || return 0
+  rm -rf "${bdir}" 2>/dev/null || true
 }
 
 # Curated trackers only ? Minerva magnets ship ~38 dead/slow ones that burn the
@@ -38,12 +84,10 @@ BT_TRACKERS=(
   "https://tracker.nanoha.org:443/announce"
 )
 
-# HTTP torrent caches ? much more reliable than magnet?peers on MiSTer
+# HTTPS torrent caches only: a downloaded .torrent must be verified by infohash.
 HTTP_META_CACHES=(
   "https://itorrents.org/torrent/%H%.torrent"
-  "http://itorrents.org/torrent/%H%.torrent"
   "https://btcache.me/torrent/%h%"
-  "http://btcache.me/torrent/%h%"
 )
 
 bt_tracker_csv() {
@@ -51,31 +95,63 @@ bt_tracker_csv() {
   printf '%s' "${BT_TRACKERS[*]}"
 }
 
-# Build a clean magnet: infohash + dn + curated trackers only
+# Build a clean magnet: infohash + URL-encoded dn + curated trackers only
 clean_magnet_uri() {
   local hash="$1" dn="${2:-torrent}" t enc uri
+  dn="$(urlencode "${dn}")"
   uri="magnet:?xt=urn:btih:${hash}&dn=${dn}"
   for t in "${BT_TRACKERS[@]}"; do
-    enc="$(printf '%s' "${t}" | sed 's/:/%3A/g; s/\//%2F/g')"
+    enc="$(urlencode "${t}")"
     uri="${uri}&tr=${enc}"
   done
   printf '%s' "${uri}"
 }
 
-# Kill leftover aria2c from this app (MiSTer has no pgrep)
+# Kill leftover aria2c started by THIS app only (PIDs from .aria2.pids,
+# verified by command line so unrelated aria2 processes are never touched).
 kill_aria2_orphans() {
-  local pids pid
-  pids="$(ps 2>/dev/null | grep -F "${ARIA2}" | grep -v grep | awk '{print $1}' || true)"
-  for pid in ${pids}; do
+  local pf pid alive pidfile_pids=() run_pids=() i
+  pf="$(aria2_pid_file)"
+  [[ -f "${pf}" ]] || return 0
+  while IFS= read -r pid; do
     [[ "${pid}" =~ ^[0-9]+$ ]] || continue
+    [[ "${pid}" == "$$" ]] && continue
+    pidfile_pids+=("${pid}")
+  done < <(sort -u "${pf}" 2>/dev/null || true)
+  for pid in "${pidfile_pids[@]}"; do
+    if aria2_pid_is_ours "${pid}"; then
+      run_pids+=("${pid}")
+    fi
+  done
+  if (( ${#run_pids[@]} == 0 )); then
+    rm -f "${pf}" 2>/dev/null || true
+    return 0
+  fi
+  for pid in "${run_pids[@]}"; do
     kill "${pid}" 2>/dev/null || true
   done
-  sleep 0.3
-  pids="$(ps 2>/dev/null | grep -F "${ARIA2}" | grep -v grep | awk '{print $1}' || true)"
-  for pid in ${pids}; do
-    [[ "${pid}" =~ ^[0-9]+$ ]] || continue
+  for i in 1 2 3 4 5; do
+    alive=0
+    for pid in "${run_pids[@]}"; do
+      kill -0 "${pid}" 2>/dev/null && alive=1
+    done
+    (( alive == 0 )) && break
+    sleep 0.1
+  done
+  for pid in "${run_pids[@]}"; do
     kill -9 "${pid}" 2>/dev/null || true
   done
+  rm -f "${pf}" 2>/dev/null || true
+}
+
+# Verify .torrent infohash matches expected hash (when hash is a 40-hex infohash).
+# Non-infohash keys (user supplied .torrent basenames) are accepted as-is.
+torrent_infohash_matches() {
+  local f="$1" want="${2,,}" got
+  [[ -f "${f}" ]] || return 1
+  [[ "${want}" =~ ^[0-9a-f]{40}$ ]] || return 0
+  got="$(torrent_infohash "${f}" 2>/dev/null || true)"
+  [[ -n "${got}" && "${got}" == "${want}" ]]
 }
 
 # True if .torrent has usable info (not an aria2 incomplete "dynamic metainfo" stub).
@@ -105,6 +181,7 @@ _fetch_aria2_bg() {
     "${ARIA2}" "$@" >>"${logf}" 2>&1 &
   fi
   pid=$!
+  aria2_track_pid "${pid}"
   if [[ "${UI_ACTIVE:-0}" == "1" ]]; then
     ui_wait_pid_abortable "${pid}" aria2
     wr=$?
@@ -112,6 +189,7 @@ _fetch_aria2_bg() {
     wait "${pid}" || wr=1
     (( wr != 0 )) && wr=1
   fi
+  aria2_untrack_pid "${pid}"
   (( wr == 2 )) && return 2
   (( wr == 0 )) && return 0
   return 1
@@ -157,10 +235,13 @@ fetch_meta_http_cache() {
       "${url}"
     wr=$?
     (( wr == 2 )) && { rm -f "${tmp}"; return 2; }
-    if torrent_meta_usable "${tmp}"; then
+    if torrent_meta_usable "${tmp}" && torrent_infohash_matches "${tmp}" "${hash}"; then
       mv -f "${tmp}" "${dest}"
       log "http cache hit ? ${dest}"
       return 0
+    fi
+    if [[ -s "${tmp}" ]]; then
+      warn "rejected torrent from ${host}: infohash mismatch or unusable"
     fi
     rm -f "${tmp}"
   done
@@ -214,13 +295,20 @@ fetch_meta_magnet() {
   (( wr == 2 )) && return 2
 
   if [[ -f "${dest}" ]]; then
-    return 0
+    if torrent_infohash_matches "${dest}" "${hash}"; then
+      return 0
+    fi
+    warn "magnet metadata has wrong infohash: removing ${dest}"
+    rm -f "${dest}"
   fi
   local found
   found="$(find "${META_DIR}" -maxdepth 1 -type f -iname "${hash}.torrent" 2>/dev/null | head -n1 || true)"
   if [[ -n "${found}" && "${found}" != "${dest}" ]]; then
-    mv -f "${found}" "${dest}"
-    return 0
+    if torrent_infohash_matches "${found}" "${hash}"; then
+      mv -f "${found}" "${dest}"
+      return 0
+    fi
+    rm -f "${found}"
   fi
   return 1
 }
@@ -244,17 +332,17 @@ fetch_one() {
     hash="$(magnet_basename "${magnet_file}")"
   fi
   hash="${hash,,}"
-  dn="$(printf '%s' "${uri}" | sed -n 's/.*[&?]dn=\([^&]*\).*/\1/p')"
+  dn="$(printf '%s' "${uri}" | sed -n 's/.*[&?]dn=\([^&]*\).*/\1/p' | urldecode)"
   [[ -z "${dn}" ]] && dn="torrent"
 
   dest="${META_DIR}/${hash}.torrent"
-  if torrent_meta_usable "${dest}"; then
+  if torrent_meta_usable "${dest}" && torrent_infohash_matches "${dest}" "${hash}"; then
     log "metadata exists: ${dest}"
     return 0
   fi
-  # Drop incomplete aria2 stubs so we actually re-fetch
+  # Drop incomplete stubs / wrong-infohash files so we actually re-fetch
   if [[ -f "${dest}" ]]; then
-    warn "removing unusable stub meta: ${dest}"
+    warn "removing unusable/mismatched meta: ${dest}"
     rm -f "${dest}"
   fi
 
@@ -280,7 +368,7 @@ source_meta_key() {
   local f="$1" typ="${2:-}" uri hash base
   if [[ -z "${typ}" ]]; then
     case "${f}" in
-      *.torrent|*.TORRENT) typ=file ;;
+      *.torrent|*.TORRENT) typ="file" ;;
       *) typ=torrent ;;
     esac
   fi
@@ -381,7 +469,7 @@ sync_enabled_metadata() {
     name="${f##*/}"
     key="$(source_meta_key "${f}" torrent)"
     dest="${META_DIR}/${key}.torrent"
-    if torrent_meta_usable "${dest}"; then
+    if torrent_meta_usable "${dest}" && torrent_infohash_matches "${dest}" "${key}"; then
       log "skip unchanged: ${name}"
       if [[ ! -s "${CATALOG_DIR}/${key}.tsv" ]]; then
         need_catalog+=("${dest}")
@@ -493,6 +581,11 @@ sync_enabled_metadata() {
     UI_QUIET=0
     return 2
   fi
+  if (( rc != 0 )); then
+    (( use_ui )) && ui_progress_done
+    UI_QUIET=0
+    return 1
+  fi
   if (( use_ui )); then
     ui_progress_paint "Sync Catalog" 1 1 "Building folder index..."
   fi
@@ -528,25 +621,33 @@ fetch_all() {
   fi
 
   ensure_dirs
-  # Full refresh: replace previous metadata/catalog.
-  clear_meta_torrent_cache
-  kill_aria2_orphans
   [[ "$(type -t enabled_magnet_files 2>/dev/null)" == "function" ]] \
     || source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/torrent_sources.sh"
 
   local -a mags=() tors=()
-  local f total cur label use_ui=0 failed=0 rc
+  local f total cur label use_ui=0 failed=0 rc bdir
   while IFS= read -r f; do [[ -n "${f}" ]] && mags+=("${f}"); done < <(enabled_magnet_files || true)
   while IFS= read -r f; do [[ -n "${f}" ]] && tors+=("${f}"); done < <(enabled_torrent_files || true)
 
+  # Move previous metadata/catalog aside; restored on failure/cancel.
+  bdir="$(_meta_refresh_backup || true)"
+  META_REFRESH_BACKUP="${bdir}"
+  kill_aria2_orphans
+
   total=$(( ${#mags[@]} + ${#tors[@]} ))
   if (( total == 0 )); then
+    _meta_refresh_commit "${bdir}"
+    META_REFRESH_BACKUP=""
     write_empty_catalog
     log "no enabled torrent sources ? metadata/catalog cleared"
     return 0
   fi
 
-  need_aria2 || return 1
+  if ! need_aria2; then
+    _meta_refresh_restore "${bdir}"
+    META_REFRESH_BACKUP=""
+    return 1
+  fi
 
   [[ "${UI_ACTIVE:-0}" == "1" ]] && use_ui=1
   cur=0
@@ -556,6 +657,8 @@ fetch_all() {
     if (( use_ui )); then ui_activity_tick; fi
     if (( use_ui )) && ui_user_wants_abort; then
       kill_aria2_orphans
+      _meta_refresh_restore "${bdir}"
+      META_REFRESH_BACKUP=""
       ui_progress_done
       UI_QUIET=0
       return 2
@@ -571,6 +674,8 @@ fetch_all() {
     rc=$?
     if (( rc == 2 )); then
       kill_aria2_orphans
+      _meta_refresh_restore "${bdir}"
+      META_REFRESH_BACKUP=""
       ui_progress_done
       UI_QUIET=0
       return 2
@@ -582,6 +687,8 @@ fetch_all() {
     if (( use_ui )); then ui_activity_tick; fi
     if (( use_ui )) && ui_user_wants_abort; then
       kill_aria2_orphans
+      _meta_refresh_restore "${bdir}"
+      META_REFRESH_BACKUP=""
       ui_progress_done
       UI_QUIET=0
       return 2
@@ -602,7 +709,16 @@ fetch_all() {
     ui_progress_done
     ui_drain_keys
   fi
-  (( failed == total )) && return 1
+  if (( failed == total )); then
+    # Nothing fetched: keep the previous catalog intact.
+    _meta_refresh_restore "${bdir}"
+    META_REFRESH_BACKUP=""
+    return 1
+  fi
+  if [[ "${META_REFRESH_DEFER_COMMIT:-0}" != "1" ]]; then
+    _meta_refresh_commit "${bdir}"
+    META_REFRESH_BACKUP=""
+  fi
   return 0
 }
 
@@ -638,19 +754,24 @@ update_metadata_and_catalog() {
     return "${fr}"
   fi
 
+  META_REFRESH_DEFER_COMMIT=1
   fetch_all full
   fr=$?
+  unset META_REFRESH_DEFER_COMMIT
   if (( fr == 2 )); then
+    # fetch_all already restored the previous metadata/catalog.
     UI_QUIET=0
-    [[ "${UI_ACTIVE:-0}" == "1" ]] && ui_msgbox "Update Metadata" "Cancelled."
+    [[ "${UI_ACTIVE:-0}" == "1" ]] && ui_msgbox "Update Metadata" "Cancelled. Previous catalog kept."
     return 2
   fi
   if (( fr != 0 )); then
-    # Fetch failed after clear ? keep catalog empty so UI matches disk.
-    write_empty_catalog
+    # fetch_all already restored the previous metadata/catalog.
+    if [[ ! -s "${CATALOG_DIR}/all.tsv" ]]; then
+      write_empty_catalog
+    fi
     UI_QUIET=0
     if [[ "${UI_ACTIVE:-0}" == "1" ]]; then
-      ui_msgbox "Update Metadata" "No metadata downloaded. Check network/trackers or enable sources."
+      ui_msgbox "Update Metadata" "No metadata downloaded. Previous catalog kept (if any)."$'\n'"Check network/trackers or enabled sources."
     fi
     return 1
   fi
@@ -658,6 +779,8 @@ update_metadata_and_catalog() {
   shopt -s nullglob
   tors=( "${META_DIR}"/*.torrent )
   if (( ${#tors[@]} == 0 )); then
+    _meta_refresh_commit "${META_REFRESH_BACKUP:-}"
+    META_REFRESH_BACKUP=""
     write_empty_catalog
     UI_QUIET=0
     return 0
@@ -669,18 +792,27 @@ update_metadata_and_catalog() {
   build_all
   fr=$?
   if (( fr == 2 )); then
+    _meta_refresh_restore "${META_REFRESH_BACKUP:-}"
+    META_REFRESH_BACKUP=""
     UI_QUIET=0
-    [[ "${UI_ACTIVE:-0}" == "1" ]] && ui_msgbox "Build Catalog" "Cancelled."
+    [[ "${UI_ACTIVE:-0}" == "1" ]] && ui_msgbox "Build Catalog" "Cancelled. Previous catalog kept."
     return 2
   fi
   if (( fr != 0 )); then
+    _meta_refresh_restore "${META_REFRESH_BACKUP:-}"
+    META_REFRESH_BACKUP=""
     rc=1
-    write_empty_catalog
+    if [[ ! -s "${CATALOG_DIR}/all.tsv" ]]; then
+      write_empty_catalog
+    fi
     if [[ "${UI_ACTIVE:-0}" == "1" ]]; then
       ui_progress_done
-      ui_msgbox "Build Catalog" "No .torrent metadata yet. Try Update Metadata again."
+      ui_msgbox "Build Catalog" "Catalog build failed. Previous catalog kept (if any)."
       return 1
     fi
+  else
+    _meta_refresh_commit "${META_REFRESH_BACKUP:-}"
+    META_REFRESH_BACKUP=""
   fi
   # User-owned magnet/torrent filenames in magnets/ are left untouched.
   UI_QUIET=0

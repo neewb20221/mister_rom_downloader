@@ -165,8 +165,8 @@ ui_detect_size() {
     c="${UI_TTY_COLS}"
   else
     # Avoid feeding tput previously exported (possibly stale) COLUMNS/LINES
-    c="$(COLUMNS= LINES= tput cols 2>/dev/null || true)"
-    l="$(COLUMNS= LINES= tput lines 2>/dev/null || true)"
+    c="$(COLUMNS='' LINES='' tput cols 2>/dev/null || true)"
+    l="$(COLUMNS='' LINES='' tput lines 2>/dev/null || true)"
   fi
   [[ "${c}" =~ ^[0-9]+$ ]] || c="${COLUMNS:-80}"
   [[ "${l}" =~ ^[0-9]+$ ]] || l="${LINES:-24}"
@@ -564,6 +564,9 @@ ui_exit_cleanup() {
   UI_SHUTTING_DOWN=1
   trap - EXIT INT TERM HUP WINCH
   ui_kill_children
+  if [[ "$(type -t app_lock_release 2>/dev/null)" == "function" ]]; then
+    app_lock_release
+  fi
   ui_cleanup
 }
 
@@ -1709,7 +1712,7 @@ ui_osk_rebuild_keys() {
     UI_OSK_KEYS+=(1 2 3 4 5 6 7 8 9 0)
     UI_OSK_KEYS+=(Q W E R T Y U I O P)
     UI_OSK_KEYS+=(A S D F G H J K L _)
-    UI_OSK_KEYS+=(Z X C V B N M @ = ?)
+    UI_OSK_KEYS+=(Z X C V B N M @ "=" ?)
   fi
   UI_OSK_KEYS+=("SPC" "BKSP" "Aa" "OK")
   if [[ "${UI_OSK_MODE}" == "filter" ]]; then

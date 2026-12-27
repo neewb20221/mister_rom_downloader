@@ -58,11 +58,11 @@ select_into_queue() {
 
   local -a idxs=()
   if [[ "${picks}" == "all" ]]; then
-    idxs=($(seq 1 "${n}"))
+    while IFS= read -r tok; do idxs+=("${tok}"); done < <(seq 1 "${n}")
   else
     for tok in ${picks}; do
       if [[ "${tok}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-        idxs+=($(seq "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"))
+        while IFS= read -r i; do idxs+=("${i}"); done < <(seq "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
       elif [[ "${tok}" =~ ^[0-9]+$ ]]; then
         idxs+=("${tok}")
       fi

@@ -124,9 +124,25 @@ dat_gh_list_ensure() {
 
 # Prefer aria2 (working CA). Skip curl SSL verify fail loops on MiSTer.
 # Return 0 ok, 1 fail, 2 cancelled (when UI_ACTIVE).
+# HTTPS only (certificate verification stays ON): DAT files control where ROMs
+# are placed, so plain HTTP or curl -k is not acceptable. Opt-in override for
+# private/local mirrors: MISTER_ALLOW_HTTP=1.
 http_get() {
   local url="$1" out="$2" logf="${DATS_DIR}/download.log" rc=0 pid wr=0
   mkdir -p "${DATS_DIR}" "$(dirname "${out}")"
+  case "${url}" in
+    https://*) ;;
+    http://*)
+      if [[ "${MISTER_ALLOW_HTTP:-0}" != "1" ]]; then
+        warn "refusing insecure HTTP URL (set MISTER_ALLOW_HTTP=1 to override): ${url}"
+        return 1
+      fi
+      ;;
+    *)
+      warn "unsupported URL scheme: ${url}"
+      return 1
+      ;;
+  esac
   if [[ -x "${ARIA2}" ]]; then
     "${ARIA2}" --allow-overwrite=true --auto-file-renaming=false \
       --follow-torrent=false --follow-metalink=false \
@@ -137,18 +153,22 @@ http_get() {
       --disable-ipv6=true \
       "${url}" >>"${logf}" 2>&1 &
     pid=$!
+    aria2_track_pid "${pid}"
     if [[ "${UI_ACTIVE:-0}" == "1" ]]; then
       ui_wait_pid_abortable "${pid}" aria2
       wr=$?
+      aria2_untrack_pid "${pid}"
       (( wr == 2 )) && return 2
       if (( wr == 0 )) && [[ -s "${out}" ]]; then return 0; fi
     else
       wait "${pid}" || rc=$?
+      aria2_untrack_pid "${pid}"
       [[ ${rc} -eq 0 && -s "${out}" ]] && return 0
     fi
   fi
   if command -v curl >/dev/null 2>&1; then
-    curl -kfsSL --connect-timeout 20 --max-time 600 -o "${out}" "${url}" >>"${logf}" 2>&1 &
+    # No -k: TLS certificate verification must stay enabled.
+    curl -fsSL --connect-timeout 20 --max-time 600 -o "${out}" "${url}" >>"${logf}" 2>&1 &
     pid=$!
     if [[ "${UI_ACTIVE:-0}" == "1" ]]; then
       ui_wait_pid_abortable "${pid}"
@@ -217,6 +237,8 @@ update_one_source() {
   mode="$(dat_get "${id}" mode)"
   local_name="$(dat_get "${id}" local)"
   [[ -n "${local_name}" ]] || die "[${id}] missing local="
+  local_name="$(safe_relpath "${local_name}" 2>/dev/null || true)"
+  [[ -n "${local_name}" ]] || die "[${id}] unsafe local= path"
 
   dest="${DATS_DIR}/${local_name}"
   tmp="${dest}.partial"
@@ -290,6 +312,8 @@ enabled_dat_files() {
   for id in $(dat_source_ids); do
     [[ "$(dat_get "${id}" enabled)" == "1" ]] || continue
     local_name="$(dat_get "${id}" local)"
+    local_name="$(safe_relpath "${local_name}" 2>/dev/null || true)"
+    [[ -n "${local_name}" ]] || continue
     path="${DATS_DIR}/${local_name}"
     [[ -f "${path}" ]] && printf '%s\n' "${path}"
   done

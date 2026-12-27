@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check LF line endings
+        run: |
+          bad=0
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              *.gz|*.jpg|*.jpeg|*.png|*/aria2c) continue ;;
+            esac
+            if LC_ALL=C grep -q $'\r' "$f"; then
+              echo "CRLF line ending: $f"
+              bad=1
+            fi
+          done < <(git ls-files -z)
+          exit "$bad"
+
+      - name: Bash syntax check
+        run: |
+          for f in Scripts/MiSTer_ROM_downloader.sh \
+                   Scripts/.config/mister_rom_downloader/mister_rom_downloader.sh \
+                   Scripts/.config/mister_rom_downloader/lib/*.sh \
+                   tools/*.sh tests/*.sh; do
+            bash -n "$f"
+          done
+
+      - name: Verify bundled aria2c checksum
+        run: |
+          cd Scripts/.config/mister_rom_downloader/bin
+          sha256sum -c aria2c.sha256
+
+      - name: ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck -x -s bash -S warning -e SC2034 \
+            Scripts/MiSTer_ROM_downloader.sh \
+            Scripts/.config/mister_rom_downloader/mister_rom_downloader.sh \
+            Scripts/.config/mister_rom_downloader/lib/*.sh \
+            tools/*.sh tests/*.sh
+
+      - name: Tests
+        run: bash tests/run_tests.sh
+
+      - name: Build release archive
+        run: bash tools/build_release.sh dist

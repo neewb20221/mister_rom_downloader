@@ -13,14 +13,37 @@ Version: see `Scripts/.config/mister_rom_downloader/VERSION`
 
 ## Install
 
-Copy `Scripts/` to the SD root (`/media/fat/`):
+### Release archive (recommended)
+
+1. Download `mister_rom_downloader-<version>.zip` and its `.sha256` from Releases
+   (or build one locally: `bash tools/build_release.sh`).
+2. Verify the archive: `sha256sum -c mister_rom_downloader-<version>.zip.sha256`.
+3. Extract it on your computer and verify the files inside:
+   `cd mister_rom_downloader-<version> && sha256sum -c SHA256SUMS`.
+4. Copy the `Scripts/` folder from the archive to the SD card root (`/media/fat/`):
 
 ```
 /media/fat/Scripts/MiSTer_ROM_downloader.sh
 /media/fat/Scripts/.config/mister_rom_downloader/
 ```
 
+### From the git checkout
+
+Copy `Scripts/` to the SD root. Keep files in LF line endings (see
+`.editorconfig`); `tools/build_release.sh` normalizes LF and executable bits
+automatically. The launcher also runs `chmod +x` on the main script, libs and
+bundled `aria2c` as a fallback.
+
 Menu: **Scripts → MiSTer_ROM_downloader** (same `MiSTer_*` naming style as other scripts).
+
+### Requirements
+
+- Linux/BusyBox environment of MiSTer (bash 4+, standard coreutils/BusyBox applets).
+- `unzip` for CD/VHD archive extraction (optional, but extraction is skipped without it).
+- `python3` optional: faster torrent infohash verification and streaming CRC32
+  lookup. Without it, infohash verification falls back to `od` + `awk` + `sha1sum`.
+- Network access over HTTPS to DAT sources and torrent caches; plain `http://`
+  DAT URLs are refused unless `MISTER_ALLOW_HTTP=1` is set explicitly.
 
 ## First run
 
@@ -60,6 +83,28 @@ If the tool helps you, donations are welcome:
 
 <img src="assets/donate_qr.png" alt="Donate QR" width="120">
 
+## Safety, privacy and troubleshooting
+
+- Downloaded `.torrent` files are verified against the requested infohash
+  (SHA-1 of the bencoded `info` dict, including base32 magnets). Metadata from
+  public caches is fetched over HTTPS only.
+- Catalog/metadata paths from torrents or DAT files are validated; `..` and
+  absolute paths are rejected. Existing different ROMs are never silently
+  overwritten (kept as `<file>.bak`).
+- A full metadata refresh is transactional: old metadata/catalog are restored
+  if the refresh fails or is cancelled. Only one app instance can run at a time.
+- Interrupted downloads keep their partial files and `*.aria2` control file in
+  `inbox/` and resume on the next attempt. Use **Options → Clear Temp Files** to
+  discard them.
+- BitTorrent peers and public trackers can see your IP address; the app does
+  not seed (`--seed-time=0`) and limits upload.
+- If something fails, check `inbox/download.log`, `dats/download.log`,
+  `meta/fetch.log` and `ui_stderr.log` in the app folder.
+
 ## License / content
+
+Code is licensed under the MIT license (see `LICENSE`). Bundled third-party
+components (aria2c, Terminus fonts) keep their own licenses — see
+`THIRD_PARTY_NOTICES.md` and `Scripts/.config/mister_rom_downloader/bin/aria2c.sha256`.
 
 This project ships **code and tooling only**. You are responsible for the legality of any torrents, magnets, and ROM files you add or download.

@@ -3,10 +3,9 @@
 set -uo pipefail
 
 options_stop_workers() {
-  # Stop app aria2 so files are not locked mid-wipe
-  killall aria2c 2>/dev/null || true
-  if [[ -x "${ARIA2}" ]]; then
-    killall "$(basename "${ARIA2}")" 2>/dev/null || true
+  # Stop only aria2 processes started by this app (tracked PIDs).
+  if [[ "$(type -t kill_aria2_orphans 2>/dev/null)" == "function" ]]; then
+    kill_aria2_orphans
   fi
   sleep 0.2
 }

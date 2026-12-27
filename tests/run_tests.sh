@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# Dependency-free test suite (bash + coreutils). Run: bash tests/run_tests.sh
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP="${ROOT}/Scripts/.config/mister_rom_downloader"
+
+# shellcheck source=/dev/null
+source "${APP}/lib/common.sh"
+# shellcheck source=/dev/null
+source "${APP}/lib/fetch_meta.sh"
+# shellcheck source=/dev/null
+source "${APP}/lib/map_targets.sh"
+# shellcheck source=/dev/null
+source "${APP}/lib/build_catalog.sh"
+# shellcheck source=/dev/null
+source "${APP}/lib/dat_sources.sh"
+# shellcheck source=/dev/null
+source "${APP}/lib/download.sh"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "${TMP}"' EXIT
+
+# Keep every test away from the real app data.
+APP_DIR="${TMP}/app"
+APP_LOCK_DIR="${APP_DIR}/.lock"
+MAGNETS_DIR="${TMP}/magnets"
+META_DIR="${TMP}/meta"
+CATALOG_DIR="${TMP}/catalog"
+SELECTION_DIR="${TMP}/selection"
+INBOX_DIR="${TMP}/inbox"
+DATS_DIR="${TMP}/dats"
+QUEUE_FILE="${SELECTION_DIR}/queue.tsv"
+GAMES_ROOT="${TMP}/games"
+DAT_SOURCES_CONF="${TMP}/dat_sources.conf"
+mkdir -p "${APP_DIR}" "${MAGNETS_DIR}" "${META_DIR}" "${CATALOG_DIR}" \
+  "${SELECTION_DIR}" "${INBOX_DIR}" "${DATS_DIR}" "${GAMES_ROOT}"
+
+PASS=0
+FAIL=0
+
+pass() { PASS=$((PASS + 1)); }
+fail() { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$1" >&2; }
+
+assert_eq() {
+  local desc="$1" got="$2" want="$3"
+  if [[ "${got}" == "${want}" ]]; then pass; else fail "${desc}: got '${got}', want '${want}'"; fi
+}
+
+assert_fails() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then fail "${desc}: expected failure"; else pass; fi
+}
+
+assert_ok() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then pass; else fail "${desc}: expected success"; fi
+}
+
+# --- 1. Path safety ---------------------------------------------------------
+assert_eq "safe_relpath normalizes ./" "$(safe_relpath './NES/Game (USA).zip')" "NES/Game (USA).zip"
+assert_eq "safe_relpath collapses //" "$(safe_relpath 'NES//Game.zip')" "NES/Game.zip"
+assert_fails "safe_relpath rejects parent traversal" safe_relpath '../evil'
+assert_fails "safe_relpath rejects embedded traversal" safe_relpath 'NES/../../evil'
+assert_fails "safe_relpath rejects absolute path" safe_relpath '/etc/passwd'
+assert_fails "safe_relpath rejects backslash" safe_relpath 'NES\..\evil'
+assert_fails "safe_relpath rejects empty" safe_relpath ''
+assert_fails "safe_relpath rejects tab/newline" safe_relpath $'NES/evil\tname'
+assert_eq "safe_under_root joins" "$(safe_under_root /games 'NES/x.zip')" "/games/NES/x.zip"
+assert_fails "safe_under_root rejects traversal" safe_under_root /games '../x'
+
+# --- 2. Magnet hashes -------------------------------------------------------
+HEX_LOWER="0123456789abcdef0123456789abcdef01234567"
+assert_eq "magnet_hash hex lower" "$(magnet_hash "magnet:?xt=urn:btih:${HEX_LOWER}&dn=x")" "${HEX_LOWER}"
+assert_eq "magnet_hash hex upper lowercased" "$(magnet_hash "magnet:?xt=urn:btih:${HEX_LOWER^^}&dn=x")" "${HEX_LOWER}"
+assert_eq "magnet_hash base32" "$(magnet_hash 'magnet:?xt=urn:btih:VGMT4NSHA2AWVOR6EVYXQUGCNSONBWE5&dn=x')" \
+  "a9993e364706816aba3e25717850c26c9cd0d89d"
+assert_fails "magnet_hash rejects garbage" magnet_hash 'magnet:?xt=urn:btih:zzzz&dn=x'
+assert_fails "magnet_hash rejects missing xt" magnet_hash 'magnet:?dn=x'
+assert_eq "base32_to_hex" "$(base32_to_hex 'MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U')" \
+  "6162636465666768696a6b6c6d6e6f7071727374"
+
+# --- 3. URL helpers ---------------------------------------------------------
+assert_eq "urlencode" "$(urlencode 'a b&c/d')" "a%20b%26c%2Fd"
+assert_eq "urldecode" "$(printf '%s' 'a%20b%26c%2Fd' | urldecode)" "a b&c/d"
+
+# --- 4. Torrent infohash verification --------------------------------------
+INFO='d6:lengthi3e4:name4:test12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae'
+TORRENT="${TMP}/t.torrent"
+printf 'd8:announce13:http://t/a/xx4:info%se' "${INFO}" > "${TORRENT}"
+EXPECTED="$(printf '%s' "${INFO}" | sha1sum | awk '{print $1}')"
+assert_eq "torrent_infohash" "$(torrent_infohash "${TORRENT}")" "${EXPECTED}"
+assert_ok "torrent_infohash_matches accepts right hash" torrent_infohash_matches "${TORRENT}" "${EXPECTED}"
+assert_fails "torrent_infohash_matches rejects wrong hash" torrent_infohash_matches "${TORRENT}" "${HEX_LOWER}"
+assert_ok "torrent_infohash_matches accepts non-infohash key" torrent_infohash_matches "${TORRENT}" "mypack"
+
+# Pure-BusyBox fallback (od+awk+sha1sum), if tools exist.
+if command -v od >/dev/null 2>&1 && command -v sha1sum >/dev/null 2>&1; then
+  RANGE="$(_torrent_info_range_awk "${TORRENT}" 2>/dev/null || true)"
+  if [[ -n "${RANGE}" ]]; then
+    read -r ST LN <<< "${RANGE}"
+    GOT_AWK="$(tail -c +$((ST + 1)) "${TORRENT}" | head -c "${LN}" | sha1sum | awk '{print $1}')"
+    assert_eq "awk infohash range fallback" "${GOT_AWK}" "${EXPECTED}"
+  fi
+fi
+assert_ok "torrent_meta_usable accepts real torrent" torrent_meta_usable "${TORRENT}"
+printf 'd4:infod6:lengthi1eee' > "${TMP}/stub.torrent"
+assert_fails "torrent_meta_usable rejects metadata without pieces" torrent_meta_usable "${TMP}/stub.torrent"
+printf 'dynamic metainfo 4:info 6:pieces' > "${TMP}/dyn.torrent"
+assert_fails "torrent_meta_usable rejects dynamic metainfo stub" torrent_meta_usable "${TMP}/dyn.torrent"
+
+# --- 5. DAT index lookup ----------------------------------------------------
+cat > "${DATS_DIR}/test.dat" <<'DAT'
+<?xml version="1.0"?>
+<datafile>
+  <header><name>Test</name></header>
+  <game name="Super Mario Bros. (USA)">
+    <description>Test</description>
+    <rom name="Super Mario Bros. (USA).nes" size="40976" crc="3337EC46"/>
+  </game>
+  <game name="Games/PSX/Final Fantasy VII (USA).chd">
+    <rom name="Final Fantasy VII (USA).chd" size="1234" crc="abcdef12"/>
+  </game>
+</datafile>
+DAT
+cat > "${DAT_SOURCES_CONF}" <<'CONF'
+[test]
+enabled=1
+local=test.dat
+CONF
+assert_eq "DAT name -> NES path" \
+  "$(dat_suggest_for_basename 'Super Mario Bros. (USA).nes')" \
+  "Super Mario Bros. (USA)/Super Mario Bros. (USA).nes"
+assert_eq "DAT archive stem -> path keeps archive name" \
+  "$(dat_suggest_for_basename 'Super Mario Bros. (USA).zip')" \
+  "Super Mario Bros. (USA)/Super Mario Bros. (USA).zip"
+assert_eq "DAT CRC -> path (case-insensitive)" \
+  "$(dat_suggest_by_crc '3337ec46' 'out.nes')" \
+  "Super Mario Bros. (USA)/out.nes"
+assert_ok "DAT index files were created" test -s "${DATS_DIR}/.idx_test.dat.name.tsv"
+assert_ok "DAT CRC index was created" test -s "${DATS_DIR}/.idx_test.dat.crc.tsv"
+assert_eq "DAT slash game name -> nested path" \
+  "$(dat_suggest_for_basename 'Final Fantasy VII (USA).chd')" \
+  "PSX/Final Fantasy VII (USA).chd"
+assert_eq "DAT CRC -> path for slash game" \
+  "$(dat_suggest_by_crc 'abcdef12' 'x.chd')" \
+  "PSX/x.chd"
+assert_fails "DAT target rejects traversal" _dat_format_target base '../../etc/passwd' ''
+assert_fails "DAT target rejects absolute" _dat_format_target base '/etc/passwd' ''
+# Change the DAT (size changes, so the stamp changes) and ensure index rebuilds.
+cat >> "${DATS_DIR}/test.dat" <<'DAT'
+<game name="Newly Added Game">
+  <rom name="Newly Added Game.gb" size="1" crc="0000beef"/>
+</game>
+DAT
+assert_eq "DAT index rebuilt after DAT change" \
+  "$(dat_suggest_for_basename 'Newly Added Game.gb')" \
+  "Newly Added Game/Newly Added Game.gb"
+
+# --- 6. Archive safety (zip-slip) ------------------------------------------
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "${TMP}" <<'PY'
+import sys, zipfile, os
+tmp = sys.argv[1]
+with zipfile.ZipFile(os.path.join(tmp, "bad.zip"), "w") as z:
+    z.writestr("../evil.txt", "x")
+with zipfile.ZipFile(os.path.join(tmp, "abs.zip"), "w") as z:
+    z.writestr("/evil.txt", "x")
+with zipfile.ZipFile(os.path.join(tmp, "good.zip"), "w") as z:
+    z.writestr("dir/file.bin", "ok")
+PY
+  if command -v unzip >/dev/null 2>&1; then
+    assert_fails "zip-slip ../ rejected" _archive_zip_entries_safe "${TMP}/bad.zip"
+    assert_fails "zip-slip absolute rejected" _archive_zip_entries_safe "${TMP}/abs.zip"
+    assert_ok "safe zip accepted" _archive_zip_entries_safe "${TMP}/good.zip"
+  fi
+fi
+
+# --- 7. Atomic catalog rebuild ---------------------------------------------
+printf '%s\n' "${CATALOG_HEADER}" > "${CATALOG_DIR}/aaa.tsv"
+printf 'h1\t1\t10\tNES/A.nes\n' >> "${CATALOG_DIR}/aaa.tsv"
+printf '%s\n' "${CATALOG_HEADER}" > "${CATALOG_DIR}/bbb.tsv"
+printf 'h2\t2\t20\tSNES/B.sfc\n' >> "${CATALOG_DIR}/bbb.tsv"
+printf '%s\n' "${CATALOG_HEADER}" > "${CATALOG_DIR}/all.tsv"
+UI_ACTIVE=0
+assert_ok "rebuild_all_tsv_from_shards" rebuild_all_tsv_from_shards
+assert_eq "all.tsv row count" "$(wc -l < "${CATALOG_DIR}/all.tsv" | tr -d '[:space:]')" "3"
+assert_ok "all.tsv contains shard row" grep -q $'^h2\t2\t20\tSNES/B.sfc$' "${CATALOG_DIR}/all.tsv"
+assert_eq "no temp all.tsv left" "$(find "${CATALOG_DIR}" -maxdepth 1 -name '.all.tsv.tmp.*' | wc -l | tr -d '[:space:]')" "0"
+
+# --- 8. Single-instance lock ------------------------------------------------
+assert_ok "lock acquired" app_lock_acquire
+assert_fails "second instance cannot acquire lock" bash -c \
+  "source '${APP}/lib/common.sh'; APP_LOCK_DIR='${APP_LOCK_DIR}'; app_lock_acquire"
+app_lock_release
+assert_ok "lock reacquired after release" app_lock_acquire
+app_lock_release
+
+# --- 9. Download path validation -------------------------------------------
+assert_fails "download_one_rom rejects ../ path" \
+  download_one_rom "${HEX_LOWER}" 1 10 '../evil' ''
+assert_fails "download_one_rom rejects ../ target" \
+  download_one_rom "${HEX_LOWER}" 1 10 'NES/a.nes' '../evil'
+
+# --- Summary ----------------------------------------------------------------
+printf 'tests: %d passed, %d failed\n' "${PASS}" "${FAIL}"
+(( FAIL == 0 ))

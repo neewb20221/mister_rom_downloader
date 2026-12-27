@@ -81,31 +81,40 @@ _dl_file_size() {
 }
 
 _dl_find_by_basename() {
-  local work="$1" base="$2"
-  find "${work}" -type f -name "${base}" 2>/dev/null | head -n1 || true
+  local work="$1" base="$2" f
+  [[ -n "${base}" && "${base}" != "." && "${base}" != ".." ]] || return 0
+  while IFS= read -r f; do
+    if [[ "${f##*/}" == "${base}" ]]; then
+      printf '%s\n' "${f}"
+      return 0
+    fi
+  done < <(find "${work}" -type f 2>/dev/null)
+  return 0
 }
 
 # Remove cancelled / discarded download artifacts for one torrent hash.
 _dl_discard_work() {
-  local hash="$1" path="${2:-}" base work f
+  local hash="$1" path="${2:-}" base work f sp
   hash="${hash//$'\r'/}"
   [[ -n "${hash}" ]] || return 0
   work="${INBOX_DIR}/${hash}"
   if [[ -n "${path}" ]]; then
     path="${path#./}"
     base="$(basename "${path}")"
-    [[ -n "${base}" ]] && rm -f "${INBOX_DIR}/${base}" 2>/dev/null || true
-    [[ -n "${path}" ]] && rm -f "${work}/${path}" 2>/dev/null || true
-    [[ -n "${base}" ]] && rm -f "${work}/${base}" 2>/dev/null || true
-    if [[ -n "${base}" && -d "${work}" ]]; then
-      f="$(_dl_find_by_basename "${work}" "${base}")"
-      [[ -n "${f}" ]] && rm -f "${f}" 2>/dev/null || true
+    if [[ "${base}" != "." && "${base}" != ".." ]]; then
+      rm -f "${INBOX_DIR}/${base}" 2>/dev/null || true
+      [[ -n "${base}" ]] && rm -f "${work}/${base}" 2>/dev/null || true
+      if [[ -d "${work}" ]]; then
+        f="$(_dl_find_by_basename "${work}" "${base}")"
+        [[ -n "${f}" && "${f}" == "${work}/"* ]] && rm -f "${f}" 2>/dev/null || true
+      fi
+    fi
+    sp="$(safe_relpath "${path}" 2>/dev/null || true)"
+    if [[ -n "${sp}" ]]; then
+      rm -f "${work}/${sp}" 2>/dev/null || true
     fi
   fi
-  # Drop aria2 control files + empty leftovers under this hash work dir
   if [[ -d "${work}" ]]; then
-    find "${work}" -type f \( -name '*.aria2' -o -size 0 \) -delete 2>/dev/null || true
-    # If only partials remain after cancel, remove whole work tree
     rm -rf "${work}" 2>/dev/null || true
   fi
   rm -f "${INBOX_DIR}/download_${hash}.log" 2>/dev/null || true
@@ -118,6 +127,7 @@ download_one_rom() {
   local prev_got=0 poll_n=0 instant=0 speed_ema=0
   DL_GOT=0 DL_TOTAL=0 DL_SPEED=0 DL_SEEDS=0 DL_PEERS=0 DL_ETA=0 DL_STATUS=""
   DOWNLOAD_LAST_SRC=""
+  DL_LAST_ERROR=""
 
   # Strip CR from catalog fields (Windows-built TSV / paste)
   hash="${hash//$'\r'/}"
@@ -126,7 +136,21 @@ download_one_rom() {
   path="${path//$'\r'/}"
   path="${path#./}"
 
-  need_aria2 || return 1
+  # Never trust catalog/torrent paths: must stay relative under work dir.
+  if ! path="$(safe_relpath "${path}")"; then
+    warn "unsafe file path in catalog: ${path:-<empty>}"
+    DL_LAST_ERROR="Unsafe file path in torrent metadata."
+    return 1
+  fi
+  if [[ -n "${target}" ]]; then
+    if ! target="$(safe_relpath "${target}")"; then
+      warn "unsafe target path: ${target:-<empty>}"
+      DL_LAST_ERROR="Unsafe target path."
+      return 1
+    fi
+  fi
+
+  need_aria2 || { DL_LAST_ERROR="aria2c not found or not executable."; return 1; }
   ensure_dirs
   [[ "$(type -t kill_aria2_orphans 2>/dev/null)" == "function" ]] \
     || source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fetch_meta.sh"
@@ -135,15 +159,17 @@ download_one_rom() {
 
   torrent="${META_DIR}/${hash}.torrent"
   [[ -f "${torrent}" ]] || torrent="$(find "${META_DIR}" -maxdepth 1 -iname "${hash}.torrent" 2>/dev/null | head -n1 || true)"
-  [[ -f "${torrent}" ]] || { warn "missing torrent meta for ${hash}"; return 1; }
+  [[ -f "${torrent}" ]] || { warn "missing torrent meta for ${hash}"; DL_LAST_ERROR="Missing torrent metadata for ${hash}."; return 1; }
   # Reject aria2/go.torrent "dynamic metainfo" stubs (cause errorCode=25 Bencode decoding failed)
   if [[ "$(type -t torrent_meta_usable 2>/dev/null)" == "function" ]] \
     && ! torrent_meta_usable "${torrent}"; then
     warn "unusable/stub torrent meta for ${hash}"
+    DL_LAST_ERROR="No usable torrent metadata for this pack."
     return 1
   fi
   if head -c 120 "${torrent}" 2>/dev/null | grep -q 'dynamic metainfo'; then
     warn "stub torrent meta (dynamic metainfo) for ${hash}"
+    DL_LAST_ERROR="No usable torrent metadata for this pack."
     return 1
   fi
 
@@ -154,7 +180,11 @@ download_one_rom() {
   mkdir -p "${work}"
   # Empty target = download only; caller places after CRC prompt
   if [[ -n "${target}" ]]; then
-    dest="${GAMES_ROOT}/${target}"
+    dest="$(safe_under_root "${GAMES_ROOT}" "${target}")" || {
+      warn "target escapes games root: ${target}"
+      DL_LAST_ERROR="Unsafe target path."
+      return 1
+    }
     dest_dir="$(dirname "${dest}")"
     mkdir -p "${dest_dir}"
   else
@@ -162,6 +192,7 @@ download_one_rom() {
   fi
 
   [[ "${size}" =~ ^[0-9]+$ ]] || size=0
+  want_size="${size}"
   expected="${size}"
   (( expected < 1 )) && expected=1
   base="$(basename "${path}")"
@@ -172,10 +203,17 @@ download_one_rom() {
   quiet_prev="${UI_QUIET:-0}"
   (( use_ui )) && UI_QUIET=1
 
+  # Preflight: do not start a download that cannot fit (plus reserve).
+  if (( want_size > 0 )) && ! require_free_space "${INBOX_DIR}" "${want_size}"; then
+    DL_LAST_ERROR="Not enough free space (need $((want_size / 1048576)) MiB, have $((SPACE_HAVE / 1048576)) MiB)."
+    (( use_ui )) && ui_progress_done
+    UI_QUIET="${quiet_prev}"
+    return 1
+  fi
+
   kill_aria2_orphans
   UI_PROGRESS_ACTIVE=0
-  # Drop stale aria2 control files that can make the 2nd download exit instantly
-  rm -f "${work}/"*.aria2 2>/dev/null || true
+  # Keep *.aria2 control files so aria2 can resume an interrupted download.
 
   logf="${INBOX_DIR}/download_${hash}.log"
   : > "${logf}"
@@ -189,6 +227,7 @@ download_one_rom() {
     --select-file="${idx}" \
     --seed-ratio=0.0 \
     --seed-time=0 \
+    --continue=true \
     --max-upload-limit=1K \
     --bt-max-peers=32 \
     --split=1 \
@@ -214,6 +253,7 @@ download_one_rom() {
     --log-level=notice \
     "${torrent}" >>"${logf}" 2>&1 &
   pid=$!
+  aria2_track_pid "${pid}"
   printf '[%s] pid=%s file=%s idx=%s\n' "$(date '+%F %T' 2>/dev/null || true)" \
     "${pid}" "${path}" "${idx}" >>"${INBOX_DIR}/download.log"
 
@@ -221,6 +261,7 @@ download_one_rom() {
   sleep 0.2
   if ! kill -0 "${pid}" 2>/dev/null; then
     wait "${pid}" 2>/dev/null || rc=$?
+    aria2_untrack_pid "${pid}"
     kill_aria2_orphans
     cat "${logf}" >>"${INBOX_DIR}/download.log" 2>/dev/null || true
     (( use_ui )) && ui_progress_done
@@ -236,8 +277,10 @@ download_one_rom() {
       kill "${pid}" 2>/dev/null || true
       sleep 0.2
       kill -9 "${pid}" 2>/dev/null || true
+      aria2_untrack_pid "${pid}"
       kill_aria2_orphans
-      _dl_discard_work "${hash}" "${path}"
+      # Keep partial data + *.aria2 control file so the next attempt resumes.
+      DL_LAST_ERROR="Cancelled. Partial data kept for resume."
       DOWNLOAD_LAST_SRC=""
       ui_progress_done
       UI_QUIET=1
@@ -299,8 +342,18 @@ download_one_rom() {
     sleep 0.5
   done
   wait "${pid}" || rc=$?
+  aria2_untrack_pid "${pid}"
   kill_aria2_orphans
   cat "${logf}" >>"${INBOX_DIR}/download.log" 2>/dev/null || true
+
+  # Never place a partial file: aria2 writes under the final name while downloading.
+  if (( rc != 0 )); then
+    (( use_ui )) && ui_progress_done
+    [[ "${UI_QUIET:-0}" == "1" ]] || UI_QUIET="${quiet_prev}"
+    DL_LAST_ERROR="Download failed (aria2 rc=${rc}). Partial data kept in inbox for resume."
+    warn "aria2 failed rc=${rc} for ${path}; partial kept"
+    return 1
+  fi
 
   src="${work}/${path}"
   if [[ ! -f "${src}" ]]; then
@@ -308,8 +361,22 @@ download_one_rom() {
   fi
   if [[ -z "${src}" || ! -f "${src}" ]]; then
     (( use_ui )) && ui_progress_done
-    if (( use_ui )); then UI_QUIET=1; else UI_QUIET="${quiet_prev}"; warn "download missing: ${path} (rc=${rc})"; fi
+    if (( use_ui )); then UI_QUIET=1; else UI_QUIET="${quiet_prev}"; fi
+    DL_LAST_ERROR="Downloaded file missing: ${path}"
+    warn "download missing: ${path} (rc=${rc})"
     return 1
+  fi
+
+  # Verify expected size when the catalog knows it.
+  if (( want_size > 0 )); then
+    sz="$(_dl_file_size "${src}")"
+    if ! [[ "${sz}" =~ ^[0-9]+$ ]] || (( sz != want_size )); then
+      (( use_ui )) && ui_progress_done
+      [[ "${UI_QUIET:-0}" == "1" ]] || UI_QUIET="${quiet_prev}"
+      DL_LAST_ERROR="Size mismatch: got ${sz} bytes, expected ${want_size}. Partial data kept for resume."
+      warn "size mismatch for ${path}: got ${sz}, expected ${want_size}"
+      return 1
+    fi
   fi
 
   DOWNLOAD_LAST_SRC="${src}"
@@ -328,6 +395,28 @@ download_one_rom() {
       log "downloaded ? ${src}"
     fi
     return 0
+  fi
+
+  # Do not silently destroy an existing different ROM: keep it as .bak.
+  if [[ -f "${dest}" ]]; then
+    if files_identical "${src}" "${dest}"; then
+      rm -f "${src}" 2>/dev/null || true
+      DOWNLOAD_LAST_SRC="${dest}"
+      find "${work}" -type f -size 0 -delete 2>/dev/null || true
+      find "${work}" -type d -empty -delete 2>/dev/null || true
+      if (( use_ui )); then
+        ui_progress_paint "Download" "${expected}" "${expected}" "Already present: ${target}"
+        ui_progress_done
+        ui_drain_keys
+        UI_QUIET=1
+      else
+        UI_QUIET="${quiet_prev}"
+      fi
+      log "already present (identical): ${dest}"
+      return 0
+    fi
+    mv -f "${dest}" "${dest}.bak" 2>/dev/null || true
+    log "backup existing file: ${dest}.bak"
   fi
 
   mv -f "${src}" "${dest}"
@@ -367,7 +456,14 @@ download_queue() {
     || source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fetch_meta.sh"
   trackers="$(bt_tracker_csv)"
 
-  for hash in ${hashes}; do
+  while IFS= read -r hash; do
+    hash="${hash//$'\r'/}"
+    [[ -n "${hash}" ]] || continue
+    if ! [[ "${hash}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      warn "bad hash in queue: ${hash}"
+      continue
+    fi
+    hash="${hash,,}"
     torrent="${META_DIR}/${hash}.torrent"
     [[ -f "${torrent}" ]] || torrent="$(find "${META_DIR}" -maxdepth 1 -iname "${hash}.torrent" | head -n1 || true)"
     [[ -f "${torrent}" ]] || { warn "missing torrent for ${hash}"; continue; }
@@ -387,6 +483,7 @@ download_queue() {
       --select-file="${select_csv}" \
       --seed-ratio=0.0 \
       --seed-time=0 \
+      --continue=true \
       --max-upload-limit=1K \
       --bt-max-peers="${ARIA2_BT_MAX_PEERS}" \
       --split="${ARIA2_SPLIT}" \
@@ -402,7 +499,7 @@ download_queue() {
 
     [[ "$(type -t kill_aria2_orphans 2>/dev/null)" == "function" ]] && kill_aria2_orphans
     place_files "${hash}" "${work}"
-  done
+  done < <(printf '%s\n' "${hashes}")
 
   log "download stage finished"
 }
@@ -416,18 +513,35 @@ place_files() {
     [[ "${h}" == "${hash}" ]] || continue
     [[ -n "${target}" ]] || continue
 
+    if ! path="$(safe_relpath "${path}")"; then
+      warn "unsafe file path in queue for ${hash}: ${path}"
+      continue
+    fi
     src="${work}/${path}"
     if [[ ! -f "${src}" ]]; then
-      src="$(find "${work}" -type f -name "$(basename "${path}")" | head -n1 || true)"
+      base="$(basename "${path}")"
+      src="$(_dl_find_by_basename "${work}" "${base}")"
     fi
-    if [[ -z "${src}" || ! -f "${src}" ]]; then
+    if [[ -z "${src}" || ! -f "${src}" || "${src}" != "${work}/"* ]]; then
       warn "not found after download: ${path}"
       continue
     fi
 
-    dest="${GAMES_ROOT}/${target}"
+    if ! dest="$(safe_under_root "${GAMES_ROOT}" "${target}")"; then
+      warn "unsafe target in queue: ${target}"
+      continue
+    fi
     dest_dir="$(dirname "${dest}")"
     mkdir -p "${dest_dir}"
+    if [[ -f "${dest}" ]]; then
+      if files_identical "${src}" "${dest}"; then
+        rm -f "${src}" 2>/dev/null || true
+        log "already present (identical): ${dest}"
+        continue
+      fi
+      mv -f "${dest}" "${dest}.bak" 2>/dev/null || true
+      log "backup existing file: ${dest}.bak"
+    fi
     mv -f "${src}" "${dest}"
     log "placed ? ${dest}"
   done < <(tail -n +2 "${QUEUE_FILE}")

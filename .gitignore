@@ -21,6 +21,13 @@ Scripts/.config/mister_rom_downloader/catalog/*
 Scripts/.config/mister_rom_downloader/dats/*
 !Scripts/.config/mister_rom_downloader/dats/README.md
 
+# --- Runtime state: lock, aria2 pid tracking, refresh backup, build output ---
+Scripts/.config/mister_rom_downloader/.lock/
+Scripts/.config/mister_rom_downloader/.aria2.pids
+Scripts/.config/mister_rom_downloader/.aria2.pids.tmp
+Scripts/.config/mister_rom_downloader/.refresh_backup/
+/dist/
+
 # --- Runtime queues / downloads / logs ---
 Scripts/.config/mister_rom_downloader/inbox/*
 !Scripts/.config/mister_rom_downloader/inbox/.gitkeep
@@ -48,3 +55,4 @@ desktop.ini
 .idea/
 .vscode/
 *.tmp
+*.tmp.*
