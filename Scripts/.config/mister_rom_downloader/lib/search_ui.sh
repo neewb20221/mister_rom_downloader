@@ -875,23 +875,9 @@ search_download_selected() {
     suggested="$(dat_rematch_archive_file "${src}" 2>/dev/null || true)"
     [[ -n "${suggested}" ]] && src_label="DAT CRC (zip)"
   fi
-  if [[ -z "${suggested}" ]] && command -v python3 >/dev/null 2>&1; then
+  if [[ -z "${suggested}" ]]; then
     # Stream in chunks: images can be multiple GB and MiSTer has little RAM.
-    crc="$(python3 - "${src}" <<'PY'
-import sys, zlib
-try:
-    z = 0
-    with open(sys.argv[1], "rb") as fh:
-        while True:
-            chunk = fh.read(1024 * 1024)
-            if not chunk:
-                break
-            z = zlib.crc32(chunk, z)
-    print("%08x" % (z & 0xffffffff))
-except Exception:
-    pass
-PY
-)"
+    crc="$(file_crc32_stream "${src}" 2>/dev/null || true)"
     if [[ "${crc}" =~ ^[0-9a-fA-F]{8}$ ]]; then
       suggested="$(dat_suggest_by_crc "${crc}" "${base}" 2>/dev/null || true)"
       [[ -n "${suggested}" ]] && src_label="DAT CRC (file)"
@@ -950,6 +936,12 @@ PY
     # Clear empty work dir after successful place
     _dl_discard_work "${hash}" ""
     DOWNLOAD_LAST_SRC=""
+    local vrc=0
+    verify_placed_file_against_dat "${dest}" || vrc=$?
+    if (( vrc != 0 )); then
+      ui_msgbox "Verify" "Saved, but DAT CRC/size check FAILED:"$'\n'"${dest}"$'\n\n'"The file may be corrupt or from a different dump."
+      return 0
+    fi
     # CD/VHD zips: offer extract into per-game folder (MiSTer docs); cart/arcade zip kept
     if ! offer_extract_placed_archive "${dest}"; then
       ui_msgbox "Download" "Saved:"$'\n'"${dest}"

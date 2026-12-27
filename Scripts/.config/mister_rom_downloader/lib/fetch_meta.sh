@@ -175,6 +175,9 @@ _fetch_aria2_bg() {
   shift
   local pid wr=0 logf
   logf="$(_fetch_log)"
+  if [[ "$(type -t rotate_log_if_big 2>/dev/null)" == "function" ]]; then
+    rotate_log_if_big "${logf}" 1048576
+  fi
   if (( timeout_sec > 0 )) && command -v timeout >/dev/null 2>&1; then
     timeout "${timeout_sec}" "${ARIA2}" "$@" >>"${logf}" 2>&1 &
   else

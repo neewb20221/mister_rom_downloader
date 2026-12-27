@@ -586,6 +586,9 @@ ui_init() {
   UI_SHUTTING_DOWN=0
   if [[ -n "${APP_DIR:-}" ]]; then
     mkdir -p "${APP_DIR}" 2>/dev/null || true
+    if [[ "$(type -t rotate_log_if_big 2>/dev/null)" == "function" ]]; then
+      rotate_log_if_big "${APP_DIR}/ui_stderr.log" 1048576
+    fi
     exec 3>&2
     exec 2>>"${APP_DIR}/ui_stderr.log"
     UI_STDERR_REDIRECTED=1

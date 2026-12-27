@@ -130,6 +130,7 @@ dat_gh_list_ensure() {
 http_get() {
   local url="$1" out="$2" logf="${DATS_DIR}/download.log" rc=0 pid wr=0
   mkdir -p "${DATS_DIR}" "$(dirname "${out}")"
+  rotate_log_if_big "${logf}" 1048576
   case "${url}" in
     https://*) ;;
     http://*)
@@ -201,13 +202,15 @@ http_get_stdout() {
 # GitHub contents JSON is often one line - never use greedy sed .*name.* on the whole file.
 resolve_github_prefix_set() {
   local repo="$1" branch="$2" dir="$3" prefix="$4"
-  local name size enc_path line cand cand_size
+  local name size sha enc_path line cand cand_size cand_sha
   DAT_RESOLVE_DL=""
   DAT_RESOLVE_NAME=""
   DAT_RESOLVE_SIZE=""
+  DAT_RESOLVE_SHA=""
   dat_gh_list_ensure "${repo}" "${branch}" "${dir}" || return 1
   name=""
   size=""
+  sha=""
   while IFS= read -r line; do
     [[ -n "${line}" ]] || continue
     cand="$(printf '%s' "${line}" | sed -n 's/.*"name":[[:space:]]*"\([^"]*\)".*/\1/p')"
@@ -215,13 +218,16 @@ resolve_github_prefix_set() {
     printf '%s' "${cand}" | grep -Fq "${prefix}" || continue
     printf '%s' "${cand}" | grep -Eq '\.dat$' || continue
     cand_size="$(printf '%s' "${line}" | sed -n 's/.*"size":[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+    cand_sha="$(printf '%s' "${line}" | sed -n 's/.*"sha":[[:space:]]*"\([0-9a-fA-F][0-9a-fA-F]*\)".*/\1/p')"
     if [[ -z "${name}" || "${cand}" > "${name}" ]]; then
       name="${cand}"
       size="${cand_size}"
+      sha="${cand_sha}"
     fi
   done < <(tr '{' '\n' < "${DATS_DIR}/.gh_list_cache")
   [[ -n "${name}" ]] || return 1
   DAT_RESOLVE_SIZE="${size}"
+  DAT_RESOLVE_SHA="${sha,,}"
   enc_path="$(printf '%s' "${dir}/${name}" | sed 's/ /%20/g')"
   DAT_RESOLVE_DL="${GITHUB_RAW}/${repo}/${branch}/${enc_path}"
   DAT_RESOLVE_NAME="${name}"
@@ -230,7 +236,7 @@ resolve_github_prefix_set() {
 # Returns: 0=updated, 1=failed, 3=unchanged (already up to date)
 update_one_source() {
   local id="$1"
-  local enabled mode local_name url repo branch dir prefix dl remote tmp dest local_sz rc=0
+  local enabled mode local_name url repo branch dir prefix dl remote remote_sha="" shafile tmp dest local_sz rc=0
   enabled="$(dat_get "${id}" enabled)"
   [[ "${enabled}" == "1" ]] || { warn "[${id}] disabled - skip"; return 3; }
 
@@ -241,6 +247,7 @@ update_one_source() {
   [[ -n "${local_name}" ]] || die "[${id}] unsafe local= path"
 
   dest="${DATS_DIR}/${local_name}"
+  shafile="${dest}.ghsha"
   tmp="${dest}.partial"
   mkdir -p "${DATS_DIR}"
   rm -f "${tmp}"
@@ -270,9 +277,19 @@ update_one_source() {
       fi
       dl="${DAT_RESOLVE_DL}"
       remote="${DAT_RESOLVE_NAME}"
-      log "[${id}] remote=${remote} size=${DAT_RESOLVE_SIZE:-?}"
-      # Skip download when local size already matches GitHub listing
-      if [[ -f "${dest}" && -n "${DAT_RESOLVE_SIZE}" && "${DAT_RESOLVE_SIZE}" =~ ^[0-9]+$ ]]; then
+      remote_sha="${DAT_RESOLVE_SHA:-}"
+      log "[${id}] remote=${remote} size=${DAT_RESOLVE_SIZE:-?} sha=${remote_sha:-?}"
+      # Prefer GitHub blob sha: same size does not mean same content.
+      if [[ -f "${dest}" && -n "${remote_sha}" ]]; then
+        if [[ -f "${shafile}" && "$(cat "${shafile}" 2>/dev/null || true)" == "${remote_sha}" ]]; then
+          local_sz="$(wc -c < "${dest}" 2>/dev/null | tr -d ' ')"
+          if [[ -z "${DAT_RESOLVE_SIZE}" || ! "${DAT_RESOLVE_SIZE}" =~ ^[0-9]+$ || "${local_sz}" == "${DAT_RESOLVE_SIZE}" ]]; then
+            log "[${id}] unchanged (sha ${remote_sha})"
+            return 3
+          fi
+        fi
+      elif [[ -f "${dest}" && -n "${DAT_RESOLVE_SIZE}" && "${DAT_RESOLVE_SIZE}" =~ ^[0-9]+$ ]]; then
+        # Fallback when listing has no sha: compare size only.
         local_sz="$(wc -c < "${dest}" 2>/dev/null | tr -d ' ')"
         if [[ "${local_sz}" == "${DAT_RESOLVE_SIZE}" ]]; then
           log "[${id}] unchanged (size ${local_sz})"
@@ -298,10 +315,18 @@ update_one_source() {
   fi
   if [[ -f "${dest}" ]] && cmp -s "${tmp}" "${dest}"; then
     rm -f "${tmp}"
+    if [[ -n "${remote_sha}" ]]; then
+      printf '%s\n' "${remote_sha}" > "${shafile}" 2>/dev/null || true
+    fi
     log "[${id}] unchanged"
     return 3
   fi
   mv -f "${tmp}" "${dest}"
+  if [[ -n "${remote_sha}" ]]; then
+    printf '%s\n' "${remote_sha}" > "${shafile}" 2>/dev/null || true
+  else
+    rm -f "${shafile}" 2>/dev/null || true
+  fi
   log "[${id}] updated -> ${dest}"
   return 0
 }

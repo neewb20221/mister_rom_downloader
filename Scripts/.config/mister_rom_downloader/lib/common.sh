@@ -162,6 +162,37 @@ safe_relpath() {
   printf '%s\n' "${out}"
 }
 
+# Keep append-only logs bounded: rotate to <file>.1 when larger than max_bytes.
+rotate_log_if_big() {
+  local f="${1-}" max="${2:-1048576}" sz
+  [[ -n "${f}" && -f "${f}" ]] || return 0
+  sz="$(wc -c < "${f}" 2>/dev/null | tr -d '[:space:]')"
+  [[ "${sz}" =~ ^[0-9]+$ ]] && (( sz > max )) || return 0
+  mv -f "${f}" "${f}.1" 2>/dev/null || true
+}
+
+# Streaming CRC-32 (zlib polynomial) in 1 MiB chunks; prints 8 lowercase hex
+# digits. Returns 1 when python3 is unavailable (BusyBox has no crc32 applet).
+file_crc32_stream() {
+  local f="${1-}"
+  [[ -f "${f}" ]] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "${f}" <<'PY' 2>/dev/null || return 1
+import sys, zlib
+try:
+    z = 0
+    with open(sys.argv[1], "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            z = zlib.crc32(chunk, z)
+    print("%08x" % (z & 0xffffffff))
+except Exception:
+    sys.exit(1)
+PY
+}
+
 # Basename that is always a single safe filename component.
 safe_basename() {
   local b

@@ -44,8 +44,27 @@ main_status_line() {
   )
   torrents=${#s[@]}
   if [[ -f "${CATALOG_DIR}/all.tsv" ]]; then
-    meta_entries=$(($(wc -l < "${CATALOG_DIR}/all.tsv") - 1))
-    (( meta_entries < 0 )) && meta_entries=0
+    # Cache the row count keyed by size/mtime: all.tsv can be huge and this
+    # runs on every menu repaint.
+    local acache="${CATALOG_DIR}/.all_count" astamp="" acur=""
+    if stat -c '%s %Y' "${CATALOG_DIR}/all.tsv" >/dev/null 2>&1; then
+      acur="$(stat -c '%s %Y' "${CATALOG_DIR}/all.tsv" 2>/dev/null || true)"
+    else
+      acur="$(ls -ln "${CATALOG_DIR}/all.tsv" 2>/dev/null | awk '{print $5, $6, $7, $8}')"
+    fi
+    if [[ -n "${acur}" && -f "${acache}" && "$(head -n1 "${acache}" 2>/dev/null || true)" == "${acur}" ]]; then
+      astamp="$(sed -n '2p' "${acache}" 2>/dev/null || true)"
+    fi
+    if [[ "${astamp}" =~ ^[0-9]+$ ]]; then
+      meta_entries="${astamp}"
+    else
+      meta_entries=$(($(wc -l < "${CATALOG_DIR}/all.tsv") - 1))
+      (( meta_entries < 0 )) && meta_entries=0
+      if [[ -n "${acur}" ]]; then
+        printf '%s\n%s\n' "${acur}" "${meta_entries}" > "${acache}.tmp.$$" 2>/dev/null \
+          && mv -f "${acache}.tmp.$$" "${acache}" 2>/dev/null || rm -f "${acache}.tmp.$$" 2>/dev/null || true
+      fi
+    fi
   fi
 
   cache="${DATS_DIR}/.entry_count"

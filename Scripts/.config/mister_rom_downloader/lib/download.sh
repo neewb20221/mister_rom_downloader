@@ -217,6 +217,7 @@ download_one_rom() {
 
   logf="${INBOX_DIR}/download_${hash}.log"
   : > "${logf}"
+  rotate_log_if_big "${INBOX_DIR}/download.log" 1048576
   trackers="$(bt_tracker_csv)"
 
   # Trackers + DHT required on MiSTer/NAT. Console readout often silent when
@@ -421,6 +422,10 @@ download_one_rom() {
 
   mv -f "${src}" "${dest}"
   DOWNLOAD_LAST_SRC="${dest}"
+  if [[ "$(type -t verify_placed_file_against_dat 2>/dev/null)" == "function" ]]; then
+    verify_placed_file_against_dat "${dest}" \
+      || DL_LAST_ERROR="DAT CRC/size mismatch: ${target}"
+  fi
 
   find "${work}" -type f -size 0 -delete 2>/dev/null || true
   find "${work}" -type d -empty -delete 2>/dev/null || true
@@ -543,7 +548,10 @@ place_files() {
       log "backup existing file: ${dest}.bak"
     fi
     mv -f "${src}" "${dest}"
-    log "placed ? ${dest}"
+    log "placed: ${dest}"
+    if [[ "$(type -t verify_placed_file_against_dat 2>/dev/null)" == "function" ]]; then
+      verify_placed_file_against_dat "${dest}" || warn "DAT verify mismatch for ${dest}"
+    fi
   done < <(tail -n +2 "${QUEUE_FILE}")
 
   find "${work}" -type f -size 0 -delete 2>/dev/null || true

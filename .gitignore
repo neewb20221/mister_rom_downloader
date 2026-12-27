@@ -36,6 +36,7 @@ Scripts/.config/mister_rom_downloader/selection/*
 Scripts/.config/mister_rom_downloader/dat_sources.conf
 **/ui_stderr.log
 **/*.log
+**/*.log.1
 **/dht.dat
 **/.session*
 **/*.aria2

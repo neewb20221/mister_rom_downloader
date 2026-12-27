@@ -202,6 +202,38 @@ assert_fails "download_one_rom rejects ../ path" \
 assert_fails "download_one_rom rejects ../ target" \
   download_one_rom "${HEX_LOWER}" 1 10 'NES/a.nes' '../evil'
 
+# --- 10. DAT verification and log rotation ---------------------------------
+cat >> "${DATS_DIR}/test.dat" <<'DAT'
+<game name="CRC Test">
+  <rom name="crc_test.bin" size="9" crc="cbf43926"/>
+</game>
+DAT
+printf '123456789' > "${TMP}/crc_test.bin"
+assert_eq "DAT expected meta exposes crc+size" \
+  "$(dat_expected_meta_for_basename 'crc_test.bin')" \
+  $'cbf43926\t9\tCRC Test'
+assert_ok "DAT verify accepts matching file" verify_placed_file_against_dat "${TMP}/crc_test.bin"
+if command -v python3 >/dev/null 2>&1; then
+  # Same basename as DAT entry, same size, different content -> CRC mismatch.
+  mkdir -p "${TMP}/badname"
+  printf '123456780' > "${TMP}/badname/crc_test.bin"
+  assert_fails "DAT verify rejects CRC mismatch" \
+    verify_placed_file_against_dat "${TMP}/badname/crc_test.bin"
+fi
+mkdir -p "${TMP}/badname2"
+printf '1234' > "${TMP}/badname2/crc_test.bin"
+assert_fails "DAT verify rejects size mismatch" \
+  verify_placed_file_against_dat "${TMP}/badname2/crc_test.bin"
+printf 'unknown' > "${TMP}/no_such_dat_entry.bin"
+assert_ok "DAT verify skips unknown file" \
+  verify_placed_file_against_dat "${TMP}/no_such_dat_entry.bin"
+
+BIGLOG="${TMP}/big.log"
+head -c 2000 /dev/zero 2>/dev/null | tr '\0' 'x' > "${BIGLOG}" || printf '%02000d' 0 > "${BIGLOG}"
+rotate_log_if_big "${BIGLOG}" 1000
+assert_ok "oversized log rotated to .1" test -s "${BIGLOG}.1"
+assert_ok "old log replaced by fresh file" test ! -s "${BIGLOG}"
+
 # --- Summary ----------------------------------------------------------------
 printf 'tests: %d passed, %d failed\n' "${PASS}" "${FAIL}"
 (( FAIL == 0 ))
