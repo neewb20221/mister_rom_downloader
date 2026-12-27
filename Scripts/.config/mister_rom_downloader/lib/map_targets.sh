@@ -36,7 +36,7 @@ ext_to_core() {
 # Guess platform folder from DAT filename (MiSTer_Console.dat ? often multi)
 dat_platform_hint() {
   local dat="$1" base
-  base="$(basename "${dat}")"
+  base="${dat##*/}"
   base="${base%.*}"
   case "${base,,}" in
     *arcade*) printf 'ARCADE' ;;
@@ -101,7 +101,7 @@ _dat_format_target() {
     [Gg]ames/*) suggest="${suggest#*/}" ;;
   esac
   if [[ "${suggest}" == */* ]]; then
-    dir="$(dirname "${suggest}")"
+    dir="${suggest%/*}"
     out="${dir}/${base}"
   elif [[ -n "${suggest}" ]]; then
     if [[ -n "${plat}" ]]; then
@@ -119,16 +119,16 @@ _dat_format_target() {
 # ---------------------------------------------------------------------------
 # Prebuilt DAT index (name -> game path, crc -> game path).
 # Parsing huge DAT XML with grep per candidate is O(files x DAT size); instead
-# scan each DAT once with awk, cache TSV indexes under dats/.idx_*, and grep
-# those small files. Cache is invalidated by DAT size/mtime.
+# scan each DAT once with awk, cache bucketed TSV indexes under dats/.idx_*,
+# and grep one small bucket per lookup. Cache is invalidated by DAT size/mtime.
 # ---------------------------------------------------------------------------
 _dat_index_paths() {
   local dat="$1" base safe
-  base="$(basename "${dat}")"
-  safe="$(printf '%s' "${base}" | tr -c 'A-Za-z0-9._-' '_')"
-  DAT_IDX_NAME="${DATS_DIR}/.idx_${safe}.name.tsv"
-  DAT_IDX_CRC="${DATS_DIR}/.idx_${safe}.crc.tsv"
-  DAT_IDX_STAMP="${DATS_DIR}/.idx_${safe}.stamp"
+  base="${dat##*/}"
+  safe="${base//[^A-Za-z0-9._-]/_}"
+  DAT_IDX_PREFIX="${DATS_DIR}/.idx_${safe}"
+  DAT_IDX_STAMP="${DAT_IDX_PREFIX}.stamp"
+  DAT_IDX_OK="${DAT_IDX_PREFIX}.ok"
 }
 
 _dat_index_stamp_of() {
@@ -139,12 +139,19 @@ _dat_index_stamp_of() {
   ls -ln -- "${dat}" 2>/dev/null | awk '{print $5, $6, $7, $8}'
 }
 
+# Build all bucket files in a temp dir, then swap them in atomically enough:
+# the .ok marker is removed before switching and written only after success.
 _dat_index_build() {
-  local dat="$1" name_out="$2" crc_out="$3" tmpn tmpc
-  tmpn="${name_out}.tmp.$$"
-  tmpc="${crc_out}.tmp.$$"
-  rm -f "${tmpn}" "${tmpc}" 2>/dev/null || true
-  LC_ALL=C awk -v crcfile="${tmpc}" '
+  local dat="$1" prefix="$2" tmpdir f base have=0
+  tmpdir="${DATS_DIR}/.idx_build.$$"
+  rm -rf "${tmpdir}" 2>/dev/null || true
+  mkdir -p "${tmpdir}" || return 1
+  LC_ALL=C awk -v tmpdir="${tmpdir}" '
+    function bucket(key) {
+      b = substr(key, 1, 1)
+      if (b !~ /^[a-z0-9]$/) b = "_"
+      return b
+    }
     BEGIN { RS="<"; game="" }
     /^game[ \t]/ || /^machine[ \t]/ {
       if (match($0, /name="[^"]*"/)) {
@@ -175,50 +182,75 @@ _dat_index_build() {
       gsub(/[\t\r\n]/, " ", rl)
       gsub(/[\t\r\n]/, " ", romc)
       gsub(/[\t\r\n]/, " ", g)
-      print "\t" rl "\t" crc "\t" romc "\t" rsz "\t" g
-      if (crc != "") print "\t" crc "\t" romc "\t" g > crcfile
+      # MiSTer Organize DATs use <machine name="MiSTer_Console"> with full
+      # path in <rom name="games\Core\...\file">: index those by basename so
+      # lookups by actual file name work (keep one row per rom).
+      rlb = rl
+      sub(/^.*[\/\\]/, "", rlb)
+      key = (rlb != "" && rlb != rl) ? rlb : rl
+      print "\t" key "\t" crc "\t" romc "\t" rsz "\t" g >> (tmpdir "/name." bucket(key) ".tsv")
+      if (crc != "") print "\t" crc "\t" romc "\t" g >> (tmpdir "/crc." bucket(crc) ".tsv")
       next
     }
-  ' "${dat}" > "${tmpn}" || { rm -f "${tmpn}" "${tmpc}" 2>/dev/null || true; return 1; }
-  [[ -s "${tmpn}" ]] || { rm -f "${tmpn}" "${tmpc}" 2>/dev/null || true; return 1; }
-  [[ -f "${tmpc}" ]] || : > "${tmpc}"
-  mv -f "${tmpn}" "${name_out}" || { rm -f "${tmpn}" "${tmpc}" 2>/dev/null || true; return 1; }
-  mv -f "${tmpc}" "${crc_out}" || { rm -f "${tmpc}" 2>/dev/null || true; return 1; }
+  ' "${dat}" || { rm -rf "${tmpdir}" 2>/dev/null || true; return 1; }
+  for f in "${tmpdir}"/name.*.tsv; do
+    [[ -s "${f}" ]] && { have=1; break; }
+  done
+  (( have )) || { rm -rf "${tmpdir}" 2>/dev/null || true; return 1; }
+
+  rm -f "${DAT_IDX_OK}" "${prefix}".name.*.tsv "${prefix}".crc.*.tsv "${DAT_IDX_STAMP}" 2>/dev/null || true
+  for f in "${tmpdir}"/*.tsv; do
+    [[ -f "${f}" ]] || continue
+    base="${f##*/}"
+    mv -f "${f}" "${prefix}.${base}" || { rm -rf "${tmpdir}" 2>/dev/null || true; return 1; }
+  done
+  rm -rf "${tmpdir}" 2>/dev/null || true
   return 0
 }
 
 # 0 when index is present and matches current DAT; builds it otherwise.
+# The .ok marker is removed during rebuild and written last, so its presence
+# plus a matching stamp guarantees a complete bucket set.
 _dat_index_ensure() {
-  local dat="$1" cur
+  local dat="$1" cur stamp=""
   _dat_index_paths "${dat}"
   cur="$(_dat_index_stamp_of "${dat}")"
-  if [[ -n "${cur}" && -s "${DAT_IDX_NAME}" && -f "${DAT_IDX_CRC}" && -f "${DAT_IDX_STAMP}" ]] \
-    && [[ "$(cat "${DAT_IDX_STAMP}" 2>/dev/null || true)" == "${cur}" ]]; then
+  if [[ -n "${cur}" && -f "${DAT_IDX_OK}" && -f "${DAT_IDX_STAMP}" ]] \
+    && IFS= read -r stamp < "${DAT_IDX_STAMP}" 2>/dev/null \
+    && [[ "${stamp}" == "${cur}" ]]; then
     return 0
   fi
-  _dat_index_build "${dat}" "${DAT_IDX_NAME}" "${DAT_IDX_CRC}" || return 1
+  _dat_index_build "${dat}" "${DAT_IDX_PREFIX}" || return 1
   printf '%s\n' "${cur}" > "${DAT_IDX_STAMP}.tmp.$$" \
     && mv -f "${DAT_IDX_STAMP}.tmp.$$" "${DAT_IDX_STAMP}" 2>/dev/null || return 1
+  : > "${DAT_IDX_OK}.tmp.$$" \
+    && mv -f "${DAT_IDX_OK}.tmp.$$" "${DAT_IDX_OK}" 2>/dev/null || return 1
   return 0
 }
 
 # Print the raw name-index line:
 #   "" <lower-name> <crc> <rom-name> <size> <game-path>
 _dat_index_find_name_line() {
-  local dat="$1" rom_name="$2" base low stem lowstem line ext
+  local dat="$1" rom_name="$2" base low stem lowstem line ext bf b
   _dat_index_ensure "${dat}" || return 1
   base="${rom_name##*/}"
   low="${base,,}"
 
-  line="$(grep -m1 -F -- $'\t'"${low}"$'\t' "${DAT_IDX_NAME}" 2>/dev/null || true)"
+  b="${low:0:1}"
+  case "${b}" in [a-z0-9]) ;; *) b="_" ;; esac
+  bf="${DAT_IDX_PREFIX}.name.${b}.tsv"
+  line="$(grep -m1 -F -- $'\t'"${low}"$'\t' "${bf}" 2>/dev/null || true)"
   if [[ -z "${line}" ]]; then
     ext="${low##*.}"
     if [[ "${low}" == *.* && "${ext}" != "${low}" ]]; then
       case "${ext}" in
         zip|7z|rar|gz|xz|zst|tgz)
           lowstem="${low%.*}"
-          line="$(grep -m1 -F -- $'\t'"${lowstem}." "${DAT_IDX_NAME}" 2>/dev/null || true)"
-          [[ -z "${line}" ]] && line="$(grep -m1 -F -- $'\t'"${lowstem}"$'\t' "${DAT_IDX_NAME}" 2>/dev/null || true)"
+          b="${lowstem:0:1}"
+          case "${b}" in [a-z0-9]) ;; *) b="_" ;; esac
+          bf="${DAT_IDX_PREFIX}.name.${b}.tsv"
+          line="$(grep -m1 -F -- $'\t'"${lowstem}." "${bf}" 2>/dev/null || true)"
+          [[ -z "${line}" ]] && line="$(grep -m1 -F -- $'\t'"${lowstem}"$'\t' "${bf}" 2>/dev/null || true)"
           ;;
       esac
     fi
@@ -228,10 +260,18 @@ _dat_index_find_name_line() {
 }
 
 # Print game path for a rom/archive basename using the cached index.
+# When the DAT rom name itself is a relative path (MiSTer Organize style,
+# e.g. games\Arcadia\...\file.bin), that path is used instead of machine name.
 _dat_index_find_name() {
-  local dat="$1" rom_name="$2" line game
+  local dat="$1" rom_name="$2" line key crc rom rsz game
   line="$(_dat_index_find_name_line "${dat}" "${rom_name}")" || return 1
-  game="$(printf '%s\n' "${line}" | cut -f6-)"
+  line="${line#$'\t'}"
+  IFS=$'\t' read -r key crc rom rsz game <<< "${line}" || return 1
+  if [[ "${rom}" == *[\\/]* ]]; then
+    [[ -n "${rom}" ]] || return 1
+    printf '%s\n' "${rom}"
+    return 0
+  fi
   [[ -n "${game}" ]] || return 1
   printf '%s\n' "${game}"
 }
@@ -249,12 +289,15 @@ dat_expected_meta_for_basename() {
     shopt -s nullglob
     dats=("${DATS_DIR}"/*.dat "${DATS_DIR}"/*.DAT)
   fi
+  local key crc rom rsz game
   for dat in "${dats[@]}"; do
     [[ -f "${dat}" ]] || continue
     _dat_index_ensure "${dat}" 2>/dev/null || continue
     line="$(_dat_index_find_name_line "${dat}" "${base}" 2>/dev/null || true)"
     [[ -n "${line}" ]] || continue
-    printf '%s\n' "${line}" | awk -F'\t' '{print $3 "\t" $5 "\t" $6}'
+    line="${line#$'\t'}"
+    IFS=$'\t' read -r key crc rom rsz game <<< "${line}" || return 1
+    printf '%s\t%s\t%s\n' "${crc}" "${rsz}" "${game}"
     return 0
   done
   return 1
@@ -300,9 +343,13 @@ verify_placed_file_against_dat() {
 
 # Print crc + rom name + game path for a CRC using the cached index.
 _dat_index_find_crc() {
-  local dat="$1" crc="$2" line
+  local dat="$1" crc="$2" line bf b
   _dat_index_ensure "${dat}" || return 1
-  line="$(grep -m1 -F -- $'\t'"${crc}"$'\t' "${DAT_IDX_CRC}" 2>/dev/null || true)"
+  crc="${crc,,}"
+  b="${crc:0:1}"
+  case "${b}" in [a-z0-9]) ;; *) b="_" ;; esac
+  bf="${DAT_IDX_PREFIX}.crc.${b}.tsv"
+  line="$(grep -m1 -F -- $'\t'"${crc}"$'\t' "${bf}" 2>/dev/null || true)"
   [[ -n "${line}" ]] || return 1
   printf '%s\n' "${line#?}"
 }
@@ -399,8 +446,7 @@ dat_suggest_by_crc() {
     if _dat_index_ensure "${dat}" 2>/dev/null; then
       hit="$(_dat_index_find_crc "${dat}" "${crc}" 2>/dev/null || true)"
       if [[ -n "${hit}" ]]; then
-        rom_name="$(printf '%s\n' "${hit}" | cut -f2)"
-        suggest="$(printf '%s\n' "${hit}" | cut -f3-)"
+        IFS=$'\t' read -r _crc rom_name suggest <<< "${hit}" || true
       fi
     else
       # Fallback for environments where the awk index cannot be built.

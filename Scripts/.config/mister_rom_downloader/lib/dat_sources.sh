@@ -236,7 +236,7 @@ resolve_github_prefix_set() {
 # Returns: 0=updated, 1=failed, 3=unchanged (already up to date)
 update_one_source() {
   local id="$1"
-  local enabled mode local_name url repo branch dir prefix dl remote remote_sha="" shafile tmp dest local_sz rc=0
+  local enabled mode local_name url repo branch dir prefix dl remote remote_sha="" shafile tmp dest local_sz size_matches rc=0
   enabled="$(dat_get "${id}" enabled)"
   [[ "${enabled}" == "1" ]] || { warn "[${id}] disabled - skip"; return 3; }
 
@@ -279,22 +279,22 @@ update_one_source() {
       remote="${DAT_RESOLVE_NAME}"
       remote_sha="${DAT_RESOLVE_SHA:-}"
       log "[${id}] remote=${remote} size=${DAT_RESOLVE_SIZE:-?} sha=${remote_sha:-?}"
-      # Prefer GitHub blob sha: same size does not mean same content.
-      if [[ -f "${dest}" && -n "${remote_sha}" ]]; then
-        if [[ -f "${shafile}" && "$(cat "${shafile}" 2>/dev/null || true)" == "${remote_sha}" ]]; then
-          local_sz="$(wc -c < "${dest}" 2>/dev/null | tr -d ' ')"
-          if [[ -z "${DAT_RESOLVE_SIZE}" || ! "${DAT_RESOLVE_SIZE}" =~ ^[0-9]+$ || "${local_sz}" == "${DAT_RESOLVE_SIZE}" ]]; then
-            log "[${id}] unchanged (sha ${remote_sha})"
-            return 3
-          fi
-        fi
-      elif [[ -f "${dest}" && -n "${DAT_RESOLVE_SIZE}" && "${DAT_RESOLVE_SIZE}" =~ ^[0-9]+$ ]]; then
-        # Fallback when listing has no sha: compare size only.
-        local_sz="$(wc -c < "${dest}" 2>/dev/null | tr -d ' ')"
-        if [[ "${local_sz}" == "${DAT_RESOLVE_SIZE}" ]]; then
-          log "[${id}] unchanged (size ${local_sz})"
+      local_sz="$(wc -c < "${dest}" 2>/dev/null | tr -d ' ' || true)"
+      size_matches=0
+      if [[ -n "${DAT_RESOLVE_SIZE}" && "${DAT_RESOLVE_SIZE}" =~ ^[0-9]+$ && "${local_sz}" == "${DAT_RESOLVE_SIZE}" ]]; then
+        size_matches=1
+      fi
+      if [[ -f "${dest}" && -n "${remote_sha}" && -f "${shafile}" ]]; then
+        # Prefer GitHub blob sha once known: same size does not mean same content.
+        if [[ "$(cat "${shafile}" 2>/dev/null || true)" == "${remote_sha}" ]] && (( size_matches )); then
+          log "[${id}] unchanged (sha ${remote_sha})"
           return 3
         fi
+      elif [[ -f "${dest}" ]] && (( size_matches )); then
+        # No sha recorded yet (existing install) or listing has no sha:
+        # keep the legacy size compare to avoid re-downloading every DAT.
+        log "[${id}] unchanged (size ${local_sz})"
+        return 3
       fi
       http_get "${dl}" "${tmp}"
       rc=$?
@@ -333,15 +333,31 @@ update_one_source() {
 
 enabled_dat_files() {
   ensure_dat_sources_conf
-  local id local_name path
-  for id in $(dat_source_ids); do
-    [[ "$(dat_get "${id}" enabled)" == "1" ]] || continue
-    local_name="$(dat_get "${id}" local)"
+  local local_name path
+  # Parse the INI once (awk) instead of one awk per source/key: this runs on
+  # every DAT lookup.
+  while IFS= read -r local_name; do
+    [[ -n "${local_name}" ]] || continue
     local_name="$(safe_relpath "${local_name}" 2>/dev/null || true)"
     [[ -n "${local_name}" ]] || continue
     path="${DATS_DIR}/${local_name}"
     [[ -f "${path}" ]] && printf '%s\n' "${path}"
-  done
+  done < <(awk '
+    function flush() {
+      if (en && loc != "") print loc
+      en = 0
+      loc = ""
+    }
+    /^\[/ { flush(); next }
+    /^enabled=/ { en = ($0 == "enabled=1"); next }
+    /^local=/ {
+      loc = $0
+      sub(/^local=/, "", loc)
+      gsub(/\r/, "", loc)
+      next
+    }
+    END { flush() }
+  ' "${DAT_SOURCES_CONF}" 2>/dev/null)
 }
 
 github_list_dat_names() {

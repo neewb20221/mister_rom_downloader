@@ -121,6 +121,9 @@ cat > "${DATS_DIR}/test.dat" <<'DAT'
   <game name="Games/PSX/Final Fantasy VII (USA).chd">
     <rom name="Final Fantasy VII (USA).chd" size="1234" crc="abcdef12"/>
   </game>
+  <machine name="MiSTer_Console">
+    <rom name="games\Arcadia\1 Arcadia\1 USA\3D Bowling (USA, Europe).bin" size="4096" crc="f3c08e19"/>
+  </machine>
 </datafile>
 DAT
 cat > "${DAT_SOURCES_CONF}" <<'CONF'
@@ -137,8 +140,10 @@ assert_eq "DAT archive stem -> path keeps archive name" \
 assert_eq "DAT CRC -> path (case-insensitive)" \
   "$(dat_suggest_by_crc '3337ec46' 'out.nes')" \
   "Super Mario Bros. (USA)/out.nes"
-assert_ok "DAT index files were created" test -s "${DATS_DIR}/.idx_test.dat.name.tsv"
-assert_ok "DAT CRC index was created" test -s "${DATS_DIR}/.idx_test.dat.crc.tsv"
+assert_ok "DAT name bucket indexes were created" \
+  bash -c 'find "$1" -maxdepth 1 -name ".idx_test.dat.name.*.tsv" -size +0c | grep -q .' _ "${DATS_DIR}"
+assert_ok "DAT CRC bucket indexes were created" \
+  bash -c 'find "$1" -maxdepth 1 -name ".idx_test.dat.crc.*.tsv" -size +0c | grep -q .' _ "${DATS_DIR}"
 assert_eq "DAT slash game name -> nested path" \
   "$(dat_suggest_for_basename 'Final Fantasy VII (USA).chd')" \
   "PSX/Final Fantasy VII (USA).chd"
@@ -147,6 +152,12 @@ assert_eq "DAT CRC -> path for slash game" \
   "PSX/x.chd"
 assert_fails "DAT target rejects traversal" _dat_format_target base '../../etc/passwd' ''
 assert_fails "DAT target rejects absolute" _dat_format_target base '/etc/passwd' ''
+assert_eq "DAT path-in-rom-name (MiSTer Organize) -> basename lookup" \
+  "$(dat_suggest_for_basename '3D Bowling (USA, Europe).bin')" \
+  "Arcadia/1 Arcadia/1 USA/3D Bowling (USA, Europe).bin"
+assert_eq "DAT expected meta for path-in-rom-name" \
+  "$(dat_expected_meta_for_basename '3D Bowling (USA, Europe).bin')" \
+  $'f3c08e19\t4096\tMiSTer_Console'
 # Change the DAT (size changes, so the stamp changes) and ensure index rebuilds.
 cat >> "${DATS_DIR}/test.dat" <<'DAT'
 <game name="Newly Added Game">

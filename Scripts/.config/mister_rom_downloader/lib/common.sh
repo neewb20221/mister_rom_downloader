@@ -50,14 +50,17 @@ need_aria2() {
 }
 
 ensure_dirs() {
-  mkdir -p \
+  local d
+  for d in \
     "${MAGNETS_DIR}" \
     "${META_DIR}" \
     "${CATALOG_DIR}" \
     "${SELECTION_DIR}" \
     "${INBOX_DIR}" \
     "${DATS_DIR}" \
-    "${GAMES_ROOT}"
+    "${GAMES_ROOT}"; do
+    [[ -d "${d}" ]] || mkdir -p "${d}"
+  done
 }
 
 read_magnet_uri() {
