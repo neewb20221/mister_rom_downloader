@@ -184,8 +184,10 @@ space_row_text() {
   bytes="${SP_BYTES[i]}"
   pct="$(space_pct "${bytes}" "${SP_TOTAL}")"
   bar="$(space_bar "${bytes}" "${SP_TOTAL}" "${bar_w}")"
-  if (( bytes < 1048576 )); then
-    sz="<1M"
+  if (( bytes < 1024 )); then
+    sz="${bytes}B"
+  elif (( bytes < 1048576 )); then
+    sz="$(( bytes / 1024 ))K"
   else
     sz="$(ui_fmt_bytes "${bytes}")"
   fi
@@ -236,7 +238,7 @@ space_delete_selected() {
   del_label="${name}"
   (( SP_ISDIR[i] )) && del_label="${name}/"
   if ! ui_yesno "Delete?" \
-    "Delete ${del_label} (${sz})?"$'\n'"This cannot be undone."; then
+    "Delete ${del_label} (${sz})?"$'\n'"This cannot be undone." no; then
     return 1
   fi
 
@@ -245,7 +247,7 @@ space_delete_selected() {
     warn_extra=$'\n'"WARNING: system / boot-related item."
   fi
   if ! ui_yesno "Confirm Delete" \
-    "Permanently delete:"$'\n'"${path}"$'\n'"Size: ${sz}${warn_extra}"$'\n\n'"Yes = delete forever"; then
+    "Permanently delete:"$'\n'"${path}"$'\n'"Size: ${sz}${warn_extra}"$'\n\n'"Yes = delete forever" no; then
     return 1
   fi
 

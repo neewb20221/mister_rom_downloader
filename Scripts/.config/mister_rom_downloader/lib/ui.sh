@@ -1392,11 +1392,13 @@ ui_setup_menu() {
 }
 
 # Small centered Yes/No dialog ? soft overlay (no desktop wipe); parent repaints after
+# Optional 3rd arg "no" selects No by default (safer for destructive prompts).
 ui_yesno() {
-  local title="$1" msg="$2"
+  local title="$1" msg="$2" def="${3:-yes}"
   local sel=0 prev=-1 key mw=54 mh=10 mx my need_full=1 tw lines
   local _rc=1
   local para rest
+  [[ "${def}" == "no" ]] && sel=1
   ui_drain_keys
   while true; do
     if ui_check_resize; then need_full=1; fi
@@ -1453,10 +1455,12 @@ ui_yesno() {
 }
 
 # OK / Cancel dialog (first letters O / C). Soft overlay. Return 0=OK, 1=Cancel.
+# Optional 3rd arg "cancel" selects Cancel by default (safer for destructive prompts).
 ui_okcancel() {
-  local title="$1" msg="$2"
+  local title="$1" msg="$2" def="${3:-ok}"
   local sel=0 prev=-1 key mw=58 mh=12 mx my need_full=1 tw lines
   local _rc=1
+  [[ "${def}" == "cancel" ]] && sel=1
   ui_drain_keys
   while true; do
     if ui_check_resize; then need_full=1; fi

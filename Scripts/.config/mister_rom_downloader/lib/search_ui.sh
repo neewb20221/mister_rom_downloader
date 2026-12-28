@@ -541,10 +541,11 @@ search_folder_browser() {
   local label total src skip sel=0 scroll=0 key need_full=1 dirty=1
   local mx my mw mh list_top list_h text_w i row
   local idx size path disp line start end
-  local -a PAGE_IDX=() PAGE_SIZE=() PAGE_PATH=() PAGE_SHOW=()
+  local -a PAGE_IDX=() PAGE_SIZE=() PAGE_PATH=() PAGE_SHOW=() PAGE_DISP=()
   local prev_sel=-1 prev_scroll=-1
   local page_loaded_scroll=-1
   local blank_row=""
+  local browse_marquee_sel=-1 browse_marquee_off=0
 
   UI_BUSY_SOFT=1
   ui_busy_show "Browse" "Opening file list..."
@@ -574,7 +575,8 @@ search_folder_browser() {
   # Load one viewport page from disk (only when scroll changes — not every cursor move).
   _fb_load_page() {
     local awk_start awk_end raw show
-    PAGE_IDX=(); PAGE_SIZE=(); PAGE_PATH=(); PAGE_SHOW=()
+    PAGE_IDX=(); PAGE_SIZE=(); PAGE_PATH=(); PAGE_SHOW=(); PAGE_DISP=()
+    browse_marquee_sel=-1; browse_marquee_off=0
     start=$((scroll + 1))
     end=$((scroll + list_h))
     (( end > total )) && end="${total}"
@@ -591,6 +593,7 @@ search_folder_browser() {
         PAGE_IDX+=("${idx}")
         PAGE_SIZE+=("${size}")
         PAGE_PATH+=("${path}")
+        PAGE_DISP+=("${disp}")
         PAGE_SHOW+=("$(search_browse_row_text "${disp}" "${size}" "${text_w}")")
       done < <(awk -v s="${awk_start}" -v e="${awk_end}" 'NR>=s && NR<=e { print; } NR>e { exit }' "${src}")
     else
@@ -601,6 +604,7 @@ search_folder_browser() {
         PAGE_IDX+=("${idx}")
         PAGE_SIZE+=("${size}")
         PAGE_PATH+=("${path}")
+        PAGE_DISP+=("${disp}")
         PAGE_SHOW+=("$(search_browse_row_text "${disp}" "${size}" "${text_w}")")
       done < <(awk -v s="${start}" -v e="${end}" 'NR>=s && NR<=e { print; } NR>e { exit }' "${src}")
     fi
@@ -693,6 +697,15 @@ search_folder_browser() {
       prev_sel="${sel}"
       prev_scroll="${scroll}"
     elif (( prev_sel != sel )); then
+      # Restore any marquee-scrolled row before moving the selection
+      if (( browse_marquee_sel >= scroll && browse_marquee_sel < scroll + list_h )); then
+        local _mpi=$((browse_marquee_sel - scroll))
+        if (( _mpi < ${#PAGE_DISP[@]} )); then
+          PAGE_SHOW[_mpi]="$(search_browse_row_text "${PAGE_DISP[_mpi]}" "${PAGE_SIZE[_mpi]}" "${text_w}")"
+        fi
+      fi
+      browse_marquee_sel=-1
+      browse_marquee_off=0
       # Same page: paint only the two selection rows
       _fb_paint_sel_only
       prev_sel="${sel}"
@@ -705,7 +718,23 @@ search_folder_browser() {
 
     key="$(ui_read_key)" || true
     case "${key}" in
-      TIMEOUT) ;;
+      TIMEOUT)
+        # Marquee long selected filenames (same behavior as the main Search list)
+        if (( sel >= scroll && sel < scroll + list_h )); then
+          local _pi=$((sel - scroll))
+          if (( _pi < ${#PAGE_DISP[@]} )) && (( ${#PAGE_DISP[_pi]} + 1 > text_w - 10 )); then
+            if (( browse_marquee_sel != sel )); then
+              browse_marquee_sel="${sel}"
+              browse_marquee_off=0
+            else
+              browse_marquee_off=$((browse_marquee_off + 1))
+            fi
+            PAGE_SHOW[_pi]="$(search_browse_row_text "${PAGE_DISP[_pi]}" "${PAGE_SIZE[_pi]}" "${text_w}" "${browse_marquee_off}")"
+            printf '\e[%d;%dH%s%s%s' $((list_top + _pi)) $((mx + 3)) \
+              "${UI_SEL}" "${PAGE_SHOW[_pi]}" "${UI_RST}"
+          fi
+        fi
+        ;;
       RESIZE) need_full=1; page_loaded_scroll=-1 ;;
       ESC)
         UI_NEED_DESKTOP=1
@@ -768,15 +797,21 @@ search_collect_tops() {
 # One-line browse row: filename (tail kept on overflow) + right-aligned size.
 # Padded to text_w so selection repaint covers the whole row.
 search_browse_row_text() {
-  local disp="$1" size="$2" text_w="$3"
-  local name_w=0 size_w=9 raw show sz sz_col
+  local disp="$1" size="$2" text_w="$3" off="${4:-}"
+  local name_w=0 size_w=9 raw show sz sz_col loop dbl
   (( text_w < 16 )) && {
     printf '%-*.*s' "${text_w}" "${text_w}" "$(ui_fit_path "${text_w}" " ${disp}")"
     return 0
   }
   name_w=$(( text_w - size_w - 1 ))
   raw=" ${disp}"
-  if (( ${#raw} > name_w )); then
+  if [[ -n "${off}" ]] && (( ${#raw} > name_w )); then
+    # Selected-row marquee: cyclic scroll left across the full filename
+    loop="${raw}   "
+    off=$(( off % ${#loop} ))
+    dbl="${loop}${loop}"
+    show="${dbl:${off}:${name_w}}"
+  elif (( ${#raw} > name_w )); then
     if (( name_w > 3 )); then
       show="...${raw:$((${#raw} - (name_w - 3)))}"
     else
@@ -868,7 +903,8 @@ search_download_selected() {
   path="${SEARCH_FILE_PATH[vref]}"
   base="$(safe_basename "${path}")"
 
-  if ! ui_okcancel "Download" "Download file?"$'\n'"${base}"; then
+  if ! ui_okcancel "Download" \
+    "Download file?"$'\n'"${base}"$'\n'"Size: $(ui_fmt_bytes "${size}")"; then
     return 0
   fi
 
@@ -940,6 +976,7 @@ search_download_selected() {
   msg="File: ${base}"
   msg+=$'\n'"Save to: ${dest}"
   msg+=$'\n'"Match: ${src_label}"
+  msg+=$'\n'"Cancel = discard (not saved)"
   if ! ui_okcancel "Place File" "${msg}"; then
     rm -f "${src}" 2>/dev/null || true
     _dl_discard_work "${hash}" "${path}"
@@ -956,7 +993,7 @@ search_download_selected() {
       ui_msgbox "Download" "Already present (identical):"$'\n'"${dest}"
       return 0
     fi
-    if ! ui_okcancel "Overwrite" "File already exists and differs:"$'\n'"${dest}"$'\n\n'"Replace it? (old file kept as .bak)"; then
+    if ! ui_okcancel "Overwrite" "File already exists and differs:"$'\n'"${dest}"$'\n\n'"Replace it? (old file kept as .bak)" cancel; then
       rm -f "${src}" 2>/dev/null || true
       _dl_discard_work "${hash}" "${path}"
       DOWNLOAD_LAST_SRC=""

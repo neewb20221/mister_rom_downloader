@@ -272,6 +272,10 @@ assert_eq "browse row fits width (long)" "${#BROWSE_LONG}" "40"
 assert_eq "browse row keeps tail+extension" "${BROWSE_LONG:0:3}" "..."
 assert_eq "browse row long keeps .zip before size" "${BROWSE_LONG: -14:4}" ".zip"
 assert_eq "browse row long size" "${BROWSE_LONG: -8}" "1.00 MiB"
+BROWSE_MARQ="$(search_browse_row_text 'A Very Long ROM File Name That Overflows (USA) (Rev 1).zip' 1048576 40 4)"
+assert_eq "browse marquee fits width" "${#BROWSE_MARQ}" "40"
+assert_eq "browse marquee scrolls left" "${BROWSE_MARQ:0:4}" "ery "
+assert_eq "browse marquee keeps size" "${BROWSE_MARQ: -8}" "1.00 MiB"
 
 SP_NAME=("Super Long Directory Name (USA) (Rev 1).zip")
 SP_BYTES=(1048576)
@@ -281,6 +285,12 @@ SPACE_ROW="$(space_row_text 0 50)"
 assert_eq "space row fits width" "${#SPACE_ROW}" "50"
 assert_eq "space row keeps name tail" "${SPACE_ROW: -4}" ".zip"
 assert_eq "space row truncated with ellipsis" "${SPACE_ROW:37:3}" "..."
+SP_NAME=("file.bin")
+SP_BYTES=(524288)
+SP_ISDIR=(0)
+SP_TOTAL=1048576
+SPACE_SMALL_ROW="$(space_row_text 0 50)"
+if [[ "${SPACE_SMALL_ROW}" == *"512K"* ]]; then pass; else fail "space row shows KiB for <1M entries"; fi
 
 assert_eq "browse hint fits 80 cols (keyboard)" \
   "$(UI_INPUT_MODE=keyboard; H="$(ui_hint_browse)"; (( ${#H} <= 72 )) && printf ok || printf '%s' "${#H}")" "ok"

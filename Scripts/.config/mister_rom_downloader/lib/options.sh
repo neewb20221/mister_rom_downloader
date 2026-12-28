@@ -132,7 +132,7 @@ options_clear_temp_files() {
 options_confirm_and_run() {
   local title="$1" warn="$2" action="$3"
   local n pid rc=0
-  if ! ui_okcancel "${title}" "${warn}"; then
+  if ! ui_okcancel "${title}" "${warn}" cancel; then
     return 1
   fi
   if [[ "${UI_ACTIVE:-0}" == "1" ]]; then
