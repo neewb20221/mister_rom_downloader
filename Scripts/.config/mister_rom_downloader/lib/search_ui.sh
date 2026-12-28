@@ -571,21 +571,6 @@ search_folder_browser() {
   ui_busy_done
   (( total < 1 )) && return 1
 
-  # Pad/truncate once per page load — cursor moves reuse PAGE_SHOW (no ui_fit/subshell).
-  _fb_fmt_show() {
-    local raw="$1" show
-    if (( ${#raw} > text_w )); then
-      if (( text_w > 3 )); then
-        show="${raw:0:$((text_w - 3))}..."
-      else
-        show="${raw:0:text_w}"
-      fi
-    else
-      printf -v show '%-*s' "${text_w}" "${raw}"
-    fi
-    printf '%s' "${show}"
-  }
-
   # Load one viewport page from disk (only when scroll changes — not every cursor move).
   _fb_load_page() {
     local awk_start awk_end raw show
@@ -606,7 +591,7 @@ search_folder_browser() {
         PAGE_IDX+=("${idx}")
         PAGE_SIZE+=("${size}")
         PAGE_PATH+=("${path}")
-        PAGE_SHOW+=("$(_fb_fmt_show " ${disp}")")
+        PAGE_SHOW+=("$(search_browse_row_text "${disp}" "${size}" "${text_w}")")
       done < <(awk -v s="${awk_start}" -v e="${awk_end}" 'NR>=s && NR<=e { print; } NR>e { exit }' "${src}")
     else
       while IFS=$'\t' read -r idx size path disp; do
@@ -616,18 +601,22 @@ search_folder_browser() {
         PAGE_IDX+=("${idx}")
         PAGE_SIZE+=("${size}")
         PAGE_PATH+=("${path}")
-        PAGE_SHOW+=("$(_fb_fmt_show " ${disp}")")
+        PAGE_SHOW+=("$(search_browse_row_text "${disp}" "${size}" "${text_w}")")
       done < <(awk -v s="${start}" -v e="${end}" 'NR>=s && NR<=e { print; } NR>e { exit }' "${src}")
     fi
     page_loaded_scroll="${scroll}"
   }
 
   _fb_footer() {
-    local page_n page_i tip
+    local page_n page_i prefix room tip
     page_n=$(( (total + list_h - 1) / list_h ))
     (( page_n < 1 )) && page_n=1
     page_i=$(( scroll / list_h + 1 ))
-    tip="${label}  $((sel + 1))/${total}  p.${page_i}/${page_n}  Esc=Back"
+    # Keep position/page visible first; torrent name gets whatever width remains.
+    prefix=" $((sel + 1))/${total}  p.${page_i}/${page_n}  "
+    room=$(( mw - 5 - ${#prefix} ))
+    (( room < 1 )) && room=1
+    tip="${prefix}$(ui_fit "${room}" "${label}")"
     printf '\e[%d;%dH%s%-*.*s%s' $((my + mh - 2)) $((mx + 2)) \
       "${UI_MUTED}" $((mw - 4)) $((mw - 4)) "${tip}" "${UI_RST}"
   }
@@ -676,7 +665,7 @@ search_folder_browser() {
     if (( need_full )); then
       ui_paint_desktop
       ui_chrome "$(app_title_ver)" \
-        "$(ui_fit $((UI_COLS - 8)) "$(ui_hint_nav)  Enter=Download")"
+        "$(ui_fit $((UI_COLS - 8)) "$(ui_hint_browse)")"
       ui_list_panel_geom 2
       mw="${UI_PW}"; mh="${UI_PH}"; mx="${UI_PX}"; my="${UI_PY}"
       ui_box "${mx}" "${my}" "${mw}" "${mh}" "Browse Files"
@@ -707,6 +696,11 @@ search_folder_browser() {
       # Same page: paint only the two selection rows
       _fb_paint_sel_only
       prev_sel="${sel}"
+    fi
+
+    if ui_hints_need_refresh; then
+      ui_chrome_footer "$(ui_fit $((UI_COLS - 8)) "$(ui_hint_browse)")"
+      ui_hints_ack
     fi
 
     key="$(ui_read_key)" || true
@@ -769,6 +763,47 @@ search_folder_browser() {
 
 search_collect_tops() {
   SEARCH_ALL_TOPS=("${SEARCH_FOLDER_ORDER[@]}")
+}
+
+# One-line browse row: filename (tail kept on overflow) + right-aligned size.
+# Padded to text_w so selection repaint covers the whole row.
+search_browse_row_text() {
+  local disp="$1" size="$2" text_w="$3"
+  local name_w=0 size_w=9 raw show sz sz_col
+  (( text_w < 16 )) && {
+    printf '%-*.*s' "${text_w}" "${text_w}" "$(ui_fit_path "${text_w}" " ${disp}")"
+    return 0
+  }
+  name_w=$(( text_w - size_w - 1 ))
+  raw=" ${disp}"
+  if (( ${#raw} > name_w )); then
+    if (( name_w > 3 )); then
+      show="...${raw:$((${#raw} - (name_w - 3)))}"
+    else
+      show="${raw:$((${#raw} - name_w))}"
+    fi
+  else
+    printf -v show '%-*s' "${name_w}" "${raw}"
+  fi
+  sz="$(ui_fmt_bytes "${size}")"
+  printf -v sz_col '%*s' "${size_w}" "${sz}"
+  printf '%s %s' "${show}" "${sz_col}"
+}
+
+# Message shown inside the list panel when there are no rows to display.
+search_empty_message() {
+  local q="${1:-}" nfolders="${2:-0}" mode="${3:-keyboard}"
+  if [[ -n "${q}" ]]; then
+    if [[ "${mode}" == "pad" ]]; then
+      printf 'No matches for "%s".  Use Filter / Discard buttons.' "${q}"
+    else
+      printf 'No matches for "%s".  Press F=Filter, D=Discard.' "${q}"
+    fi
+  elif [[ "${nfolders}" =~ ^[0-9]+$ ]] && (( nfolders > 0 )); then
+    printf 'Nothing to show.'
+  else
+    printf 'No torrents in catalog.  Use Torrent Files - Update Metadata.'
+  fi
 }
 
 # Build padded list-row text (no ANSI).
@@ -1199,7 +1234,7 @@ search_ui() {
       local dim=0
       [[ "${focus}" != "list" ]] && dim=1
       # Selection-only: rewrite 1?2 rows (still fast). Full page: batched + line-diff.
-      if (( prev_scroll == scroll && prev_sel >= 0 )); then
+      if (( visible > 0 && prev_scroll == scroll && prev_sel >= 0 )); then
         ui_buf_reset
         UI_BUF_HOLD=1
         if (( prev_sel >= scroll && prev_sel < scroll + tree_h )); then
@@ -1215,9 +1250,16 @@ search_ui() {
       else
         ui_vp_begin "${tree_top}" "${tree_h}" $((mx + 3)) "${text_w}"
         UI_BUF_HOLD=1
+        local empty_msg=""
+        if (( visible < 1 )); then
+          empty_msg=" $(search_empty_message "${query}" "${#SEARCH_FOLDER_ORDER[@]}" "${UI_INPUT_MODE}")"
+        fi
         for ((i=0; i<tree_h; i++)); do
           row=$((tree_top + i))
-          if (( scroll + i < visible )); then
+          if (( visible < 1 && i == 0 )); then
+            ui_vp_put 0 "${row}" $((mx + 3)) \
+              "${UI_MUTED}$(printf '%-*.*s' "${text_w}" "${text_w}" "$(ui_fit "${text_w}" "${empty_msg}")")${UI_RST}"
+          elif (( scroll + i < visible )); then
             if (( scroll + i == sel )); then
               _search_paint_row "${row}" $((scroll + i)) 1 "${text_w}" "${mx}" "${dim}" "${i}"
             else
@@ -1258,7 +1300,8 @@ search_ui() {
       ui_draw_item_row $((bx + 43)) $((bx + 43)) "${btn_row}" "${BTN_W[3]}" 0 \
         "${BTN_HOTS[3]}" "${BTN_LABELS[3]}" "" "${s3}"
       local hint="Folders:${SEARCH_STAT_FOLDERS}  Files:${SEARCH_STAT_FILES}"
-      [[ -n "${query}" ]] && hint+="  [${query}]"
+      # Active filter first so a long query is never hidden by truncation
+      [[ -n "${query}" ]] && hint="[${query}]  ${hint}"
       ui_goto $((my + mh - 2)) $((mx + 3))
       UI_BUF+="${UI_MUTED}$(printf '%-*.*s' $((mw-6)) $((mw-6)) "$(ui_fit $((mw-6)) "${hint}")")${UI_RST}"
       UI_BUF_HOLD=0

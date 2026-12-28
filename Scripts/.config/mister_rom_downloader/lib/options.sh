@@ -164,8 +164,8 @@ options_menu() {
   while true; do
     local -a items=(
       "C|Clear Torrents + DB|Delete magnets/torrents, meta and catalog"
-      "|Clear DAT Files + DB|Delete downloaded .dat files and DAT cache"
-      "|Clear Temp Files|Partials, inbox, caches, logs"
+      "D|Clear DAT Files + DB|Delete downloaded .dat files and DAT cache"
+      "T|Clear Temp Files|Partials, inbox, caches, logs"
       "B|Back|"
     )
     if ! ui_setup_menu \

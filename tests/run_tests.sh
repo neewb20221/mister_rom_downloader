@@ -17,6 +17,12 @@ source "${APP}/lib/build_catalog.sh"
 source "${APP}/lib/dat_sources.sh"
 # shellcheck source=/dev/null
 source "${APP}/lib/download.sh"
+# shellcheck source=/dev/null
+source "${APP}/lib/ui.sh"
+# shellcheck source=/dev/null
+source "${APP}/lib/search_ui.sh"
+# shellcheck source=/dev/null
+source "${APP}/lib/space_ui.sh"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
@@ -244,6 +250,46 @@ head -c 2000 /dev/zero 2>/dev/null | tr '\0' 'x' > "${BIGLOG}" || printf '%02000
 rotate_log_if_big "${BIGLOG}" 1000
 assert_ok "oversized log rotated to .1" test -s "${BIGLOG}.1"
 assert_ok "old log replaced by fresh file" test ! -s "${BIGLOG}"
+
+# --- 11. UI helpers / empty states -----------------------------------------
+UI_INPUT_MODE="keyboard"
+assert_eq "search empty message: filter (keyboard)" \
+  "$(search_empty_message 'mario' 10 keyboard)" \
+  'No matches for "mario".  Press F=Filter, D=Discard.'
+assert_eq "search empty message: filter (pad)" \
+  "$(search_empty_message 'mario' 10 pad)" \
+  'No matches for "mario".  Use Filter / Discard buttons.'
+assert_eq "search empty message: empty catalog" \
+  "$(search_empty_message '' 0 keyboard)" \
+  'No torrents in catalog.  Use Torrent Files - Update Metadata.'
+
+BROWSE_SHORT="$(search_browse_row_text 'A.nes' 512 30)"
+assert_eq "browse row fits width (short)" "${#BROWSE_SHORT}" "30"
+assert_eq "browse row name column" "${BROWSE_SHORT:0:6}" " A.nes"
+assert_eq "browse row size column" "${BROWSE_SHORT: -5}" "512 B"
+BROWSE_LONG="$(search_browse_row_text 'A Very Long ROM File Name That Overflows (USA) (Rev 1).zip' 1048576 40)"
+assert_eq "browse row fits width (long)" "${#BROWSE_LONG}" "40"
+assert_eq "browse row keeps tail+extension" "${BROWSE_LONG:0:3}" "..."
+assert_eq "browse row long keeps .zip before size" "${BROWSE_LONG: -14:4}" ".zip"
+assert_eq "browse row long size" "${BROWSE_LONG: -8}" "1.00 MiB"
+
+SP_NAME=("Super Long Directory Name (USA) (Rev 1).zip")
+SP_BYTES=(1048576)
+SP_ISDIR=(0)
+SP_TOTAL=2097152
+SPACE_ROW="$(space_row_text 0 50)"
+assert_eq "space row fits width" "${#SPACE_ROW}" "50"
+assert_eq "space row keeps name tail" "${SPACE_ROW: -4}" ".zip"
+assert_eq "space row truncated with ellipsis" "${SPACE_ROW:37:3}" "..."
+
+assert_eq "browse hint fits 80 cols (keyboard)" \
+  "$(UI_INPUT_MODE=keyboard; H="$(ui_hint_browse)"; (( ${#H} <= 72 )) && printf ok || printf '%s' "${#H}")" "ok"
+assert_eq "browse hint fits 80 cols (pad)" \
+  "$(UI_INPUT_MODE=pad; H="$(ui_hint_browse)"; (( ${#H} <= 72 )) && printf ok || printf '%s' "${#H}")" "ok"
+assert_eq "space hint fits 80 cols (keyboard)" \
+  "$(UI_INPUT_MODE=keyboard; H="$(space_hint_footer)"; (( ${#H} <= 72 )) && printf ok || printf '%s' "${#H}")" "ok"
+assert_eq "space hint fits 80 cols (pad)" \
+  "$(UI_INPUT_MODE=pad; H="$(space_hint_footer)"; (( ${#H} <= 72 )) && printf ok || printf '%s' "${#H}")" "ok"
 
 # --- Summary ----------------------------------------------------------------
 printf 'tests: %d passed, %d failed\n' "${PASS}" "${FAIL}"

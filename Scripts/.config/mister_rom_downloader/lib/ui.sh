@@ -132,6 +132,31 @@ ui_hint_edit_btns() {
   fi
 }
 
+ui_hint_browse() {
+  if [[ "${UI_INPUT_MODE}" == "pad" ]]; then
+    printf '%s' "D-Pad Move  Left/Right=Page  A=Download  B=Back"
+  else
+    printf '%s' "Up/Down Move  Left/Right=Page  Enter=Download  Esc=Back"
+  fi
+}
+
+ui_hint_osk() {
+  local mode="${1:-edit}"
+  if [[ "${mode}" == "filter" ]]; then
+    if [[ "${UI_INPUT_MODE}" == "pad" ]]; then
+      printf '%s' " Type text  Down=Keyboard  A=Apply  B=Cancel"
+    else
+      printf '%s' " Enter=Search  Down=Keyboard  OK=Apply  DISCARD=Clear  Esc=Cancel"
+    fi
+  else
+    if [[ "${UI_INPUT_MODE}" == "pad" ]]; then
+      printf '%s' " Type text  Down=Keyboard  A=OK  B=Cancel"
+    else
+      printf '%s' " Enter=OK  Down=Keyboard  Esc=Cancel"
+    fi
+  fi
+}
+
 ui_buf_reset() { UI_BUF=""; }
 ui_buf_flush() { printf '%s' "${UI_BUF}"; UI_BUF=""; }
 
@@ -1369,8 +1394,9 @@ ui_setup_menu() {
 # Small centered Yes/No dialog ? soft overlay (no desktop wipe); parent repaints after
 ui_yesno() {
   local title="$1" msg="$2"
-  local sel=0 prev=-1 key mw=54 mh=10 mx my need_full=1
+  local sel=0 prev=-1 key mw=54 mh=10 mx my need_full=1 tw lines
   local _rc=1
+  local para rest
   ui_drain_keys
   while true; do
     if ui_check_resize; then need_full=1; fi
@@ -1378,20 +1404,35 @@ ui_yesno() {
       ui_detect_size
       # Soft: draw on top of parent ? no ui_paint_desktop / chrome
       mw=54; (( mw > UI_COLS - 6 )) && mw=$((UI_COLS - 6))
-      mh=10
+      tw=$((mw - 6))
+      # Size the box to the wrapped message (max 6 lines) so text is never clipped
+      lines=0
+      msg="${msg//$'\r'/}"
+      while IFS= read -r para || [[ -n "${para}" ]]; do
+        rest="${para}"
+        (( lines++ ))
+        while (( ${#rest} > tw )); do
+          rest="${rest:tw}"
+          (( lines++ ))
+        done
+      done <<< "${msg}"
+      (( lines < 1 )) && lines=1
+      (( lines > 6 )) && lines=6
+      mh=$(( lines + 7 ))
+      (( mh < 10 )) && mh=10
       mx=$(( (UI_COLS - mw) / 2 + 1 ))
       my=$(( (UI_ROWS - mh) / 2 ))
       (( my < 3 )) && my=3
       ui_box "${mx}" "${my}" "${mw}" "${mh}" "${title}"
-      ui_print_wrapped $((mx+3)) $((my+2)) $((mw-6)) 3 "${UI_PANEL}" "${msg}"
+      ui_print_wrapped $((mx+3)) $((my+2)) "${tw}" "${lines}" "${UI_PANEL}" "${msg}"
       prev=-1
       need_full=0
     fi
     if (( prev != sel )); then
       ui_buf_reset
       UI_BUF_HOLD=1
-      ui_draw_item_row $((mx+4)) $((mx+4)) $((my+6)) 12 0 "Y" "Yes" "" "$([[ $sel -eq 0 ]] && echo 1 || echo 0)"
-      ui_draw_item_row $((mx+20)) $((mx+20)) $((my+6)) 12 0 "N" "No" "" "$([[ $sel -eq 1 ]] && echo 1 || echo 0)"
+      ui_draw_item_row $((mx+4)) $((mx+4)) $((my+mh-4)) 12 0 "Y" "Yes" "" "$([[ $sel -eq 0 ]] && echo 1 || echo 0)"
+      ui_draw_item_row $((mx+20)) $((mx+20)) $((my+mh-4)) 12 0 "N" "No" "" "$([[ $sel -eq 1 ]] && echo 1 || echo 0)"
       UI_BUF_HOLD=0
       ui_buf_flush
       prev="${sel}"
@@ -1979,7 +2020,7 @@ ui_input_box() {
       ui_osk_geom
       printf '\e[%d;%dH%s%-*.*s%s' $((UI_OSK_OY - 1)) "${UI_OSK_OX}" \
         "${UI_MUTED}" $((UI_OSK_OW)) $((UI_OSK_OW)) \
-        "$(ui_fit "${UI_OSK_OW}" " ${prompt}  |  Enter=OK  Down=Keyboard  Esc=Cancel")" "${UI_RST}"
+        "$(ui_fit "${UI_OSK_OW}" " ${prompt}  |$(ui_hint_osk edit)")" "${UI_RST}"
       ui_osk_paint "${title}"
       osk_dirty=0
     fi
@@ -2023,7 +2064,7 @@ ui_filter_dialog() {
       ui_osk_geom
       printf '\e[%d;%dH%s%-*.*s%s' $((UI_OSK_OY - 1)) "${UI_OSK_OX}" \
         "${UI_MUTED}" $((UI_OSK_OW)) $((UI_OSK_OW)) \
-        "$(ui_fit "${UI_OSK_OW}" " Enter=Search  Down=Keyboard  OK=Apply  DISCARD=Clear  Esc=Cancel")" "${UI_RST}"
+        "$(ui_fit "${UI_OSK_OW}" "$(ui_hint_osk filter)")" "${UI_RST}"
       ui_osk_paint "${title}"
       osk_dirty=0
     fi
@@ -2064,41 +2105,42 @@ ui_filter_dialog() {
 
 ui_msgbox() {
   local title="$1" msg="$2" mw mh mx my key tw lines para rest
+  local need_full=1
   # Soft overlay ? keep parent under the box (parent soft-repaints via UI_NEED_REPAINT)
   ui_drain_keys
-  ui_detect_size
-  mw=$((UI_COLS - 10)); (( mw > 60 )) && mw=60
-  (( mw < 40 )) && mw=$((UI_COLS - 4))
-  tw=$((mw - 6))
-  # height fits wrapped message incl. newlines (max 6 lines) + chrome
-  lines=0
   msg="${msg//$'\r'/}"
-  while IFS= read -r para || [[ -n "${para}" ]]; do
-    rest="${para}"
-    (( lines++ ))
-    while (( ${#rest} > tw )); do
-      rest="${rest:tw}"
-      (( lines++ ))
-    done
-  done <<< "${msg}"
-  (( lines < 1 )) && lines=1
-  (( lines > 6 )) && lines=6
-  mh=$(( lines + 6 ))
-  mx=$(( (UI_COLS - mw) / 2 + 1 ))
-  my=$(( (UI_ROWS - mh) / 2 ))
-  (( my < 3 )) && my=3
-  ui_box "${mx}" "${my}" "${mw}" "${mh}" "${title}"
-  ui_print_wrapped $((mx+3)) $((my+2)) "${tw}" "${lines}" "${UI_PANEL}" "${msg}"
-  printf '\e[%d;%dH%s%-*.*s%s' $((my+mh-2)) $((mx+3)) \
-    "${UI_VALUE}" "${tw}" "${tw}" "[ Press Enter ]" "${UI_RST}"
   while true; do
+    if (( need_full )); then
+      ui_detect_size
+      mw=$((UI_COLS - 10)); (( mw > 60 )) && mw=60
+      (( mw < 40 )) && mw=$((UI_COLS - 4))
+      tw=$((mw - 6))
+      # height fits wrapped message incl. newlines (max 6 lines) + chrome
+      lines=0
+      while IFS= read -r para || [[ -n "${para}" ]]; do
+        rest="${para}"
+        (( lines++ ))
+        while (( ${#rest} > tw )); do
+          rest="${rest:tw}"
+          (( lines++ ))
+        done
+      done <<< "${msg}"
+      (( lines < 1 )) && lines=1
+      (( lines > 6 )) && lines=6
+      mh=$(( lines + 6 ))
+      mx=$(( (UI_COLS - mw) / 2 + 1 ))
+      my=$(( (UI_ROWS - mh) / 2 ))
+      (( my < 3 )) && my=3
+      ui_box "${mx}" "${my}" "${mw}" "${mh}" "${title}"
+      ui_print_wrapped $((mx+3)) $((my+2)) "${tw}" "${lines}" "${UI_PANEL}" "${msg}"
+      printf '\e[%d;%dH%s%-*.*s%s' $((my+mh-2)) $((mx+3)) \
+        "${UI_VALUE}" "${tw}" "${tw}" "[ Press Enter ]" "${UI_RST}"
+      need_full=0
+    fi
     key="$(ui_read_key)" || true
     case "${key}" in
       TIMEOUT) continue ;;
-      RESIZE)
-        ui_detect_size
-        continue
-        ;;
+      RESIZE) need_full=1; continue ;;
       ENTER|ESC|q|Q) break ;;
     esac
   done

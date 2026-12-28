@@ -230,7 +230,7 @@ edit_torrent_magnet_files() {
   _paint_buttons() {
     btn_row=$((my + mh - 3))
     bx=$((mx + 2))
-    local s0=0 s1=0 s2=0 sel_n
+    local s0=0 s1=0 s2=0 sel_n status
     if [[ "${focus}" == "btns" ]]; then
       (( bsel == 0 )) && s0=1
       (( bsel == 1 )) && s1=1
@@ -243,9 +243,14 @@ edit_torrent_magnet_files() {
     ui_draw_item_row $((bx + 26)) $((bx + 26)) "${btn_row}" "${BTN_W[2]}" 0 \
       "${BTN_HOTS[2]}" "${BTN_LABELS[2]}" "" "${s2}"
     sel_n="$(_count_selected)"
+    if [[ -n "${filter}" ]]; then
+      status="Selected:${sel_n}/${n}  Matches:${show_n}/${n}  Filter:[${filter}]"
+    else
+      status="Selected:${sel_n}/${n}  Esc=Save+Back"
+    fi
     printf '\e[%d;%dH%s%-*.*s%s' $((my+mh-2)) $((mx+2)) \
       "${UI_MUTED}" $((mw-4)) $((mw-4)) \
-      "Selected:${sel_n}/${n}  Esc=Save+Back" "${UI_RST}"
+      "$(ui_fit $((mw-4)) "${status}")" "${UI_RST}"
   }
 
   _act_all() {
@@ -347,16 +352,27 @@ edit_torrent_magnet_files() {
     if (( dirty )); then
       dim=0
       [[ "${focus}" != "list" ]] && dim=1
-      if (( prev_scroll == scroll && prev_sel >= 0 )); then
+      if (( show_n > 0 && prev_scroll == scroll && prev_sel >= 0 )); then
         if (( prev_sel >= scroll && prev_sel < scroll + list_h )); then
           _paint_src_row $((list_top + prev_sel - scroll)) "${prev_sel}" 0 0
         fi
-        if (( show_n > 0 && sel >= scroll && sel < scroll + list_h )); then
+        if (( sel >= scroll && sel < scroll + list_h )); then
           _paint_src_row $((list_top + sel - scroll)) "${sel}" 1 "${dim}"
         fi
       else
+        local empty_msg=""
+        if (( show_n < 1 )); then
+          if [[ -n "${filter}" ]]; then
+            empty_msg=" No matches for \"${filter}\".  Press F to change filter."
+          else
+            empty_msg=" No torrent source files found."
+          fi
+        fi
         for ((i=0; i<list_h; i++)); do
-          if (( scroll + i < show_n && scroll + i == sel )); then
+          if (( show_n < 1 && i == 0 )); then
+            printf '\e[%d;%dH%s%-*.*s%s' $((list_top + i)) $((mx+2)) \
+              "${UI_MUTED}" "${tw}" "${tw}" "$(ui_fit "${tw}" "${empty_msg}")" "${UI_RST}"
+          elif (( scroll + i < show_n && scroll + i == sel )); then
             _paint_src_row $((list_top + i)) $((scroll + i)) 1 "${dim}"
           elif (( scroll + i < show_n )); then
             _paint_src_row $((list_top + i)) $((scroll + i)) 0 0

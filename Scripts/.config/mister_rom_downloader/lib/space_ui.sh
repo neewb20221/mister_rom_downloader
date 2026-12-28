@@ -179,7 +179,7 @@ space_breadcrumb() {
 
 space_row_text() {
   local i="$1" text_w="$2" bar_w=18
-  local bytes pct bar sz name suffix pad_name
+  local bytes pct bar sz name suffix pad_name prefix prefix_len name_w
   (( i < 0 || i >= ${#SP_NAME[@]} )) && { printf '%*s' "${text_w}" ''; return 0; }
   bytes="${SP_BYTES[i]}"
   pct="$(space_pct "${bytes}" "${SP_TOTAL}")"
@@ -194,7 +194,28 @@ space_row_text() {
   (( SP_ISDIR[i] )) && suffix="/"
   # Layout: [bar] pct%  size  name/
   printf -v pad_name '%s%s' "${name}" "${suffix}"
-  printf '[%s] %3d%%  %-8s  %s' "${bar}" "${pct}" "${sz}" "${pad_name}"
+  printf -v prefix '[%s] %3d%%  %-8s  ' "${bar}" "${pct}" "${sz}"
+  prefix_len=${#prefix}
+  name_w=$(( text_w - prefix_len ))
+  (( name_w < 1 )) && name_w=1
+  if (( ${#pad_name} > name_w )); then
+    # Keep the end of long names (extension/tags) visible
+    if (( name_w > 3 )); then
+      pad_name="...${pad_name:$((${#pad_name} - (name_w - 3)))}"
+    else
+      pad_name="${pad_name:$((${#pad_name} - name_w))}"
+    fi
+  fi
+  printf '%s%s' "${prefix}" "${pad_name}"
+}
+
+# Footer hint that fits 80 columns and the active input device
+space_hint_footer() {
+  if [[ "${UI_INPUT_MODE}" == "pad" ]]; then
+    printf '%s' "D-Pad Move  A=Open  L/R=Buttons  B=Up/Exit"
+  else
+    printf '%s' "Up/Down Move  Enter=Open  Del=Delete  R=Rescan  Esc=Up/Exit"
+  fi
 }
 
 # Delete selected entry. Return 0 deleted, 1 cancelled/blocked, 2 rm cancelled mid-flight.
@@ -297,7 +318,7 @@ space_analyzer_ui() {
     if (( need_full )); then
       ui_paint_desktop
       ui_chrome "$(app_title_ver)" \
-        "$(ui_fit $((UI_COLS - 8)) "$(ui_hint_nav)  Enter=Open  Del=Delete  R=Rescan")"
+        "$(ui_fit $((UI_COLS - 8)) "$(space_hint_footer)")"
       ui_list_panel_geom 2
       mw="${UI_PW}"; mh="${UI_PH}"; mx="${UI_PX}"; my="${UI_PY}"
       ui_box "${mx}" "${my}" "${mw}" "${mh}" "Space Analyzer"
@@ -405,8 +426,7 @@ space_analyzer_ui() {
     fi
 
     if ui_hints_need_refresh; then
-      ui_chrome "$(app_title_ver)" \
-        "$(ui_fit $((UI_COLS - 8)) "$(ui_hint_nav)  Enter=Open  Del=Delete  R=Rescan")"
+      ui_chrome_footer "$(ui_fit $((UI_COLS - 8)) "$(space_hint_footer)")"
       ui_hints_ack
     fi
 
