@@ -245,6 +245,68 @@ printf 'unknown' > "${TMP}/no_such_dat_entry.bin"
 assert_ok "DAT verify skips unknown file" \
   verify_placed_file_against_dat "${TMP}/no_such_dat_entry.bin"
 
+# --- 10b. Performance helpers (caches / single-pass indexes / log parse) ----
+# DAT enabled-list cache must pick up dat_set toggles immediately.
+dat_set test enabled 0
+dat_enabled_files_fill
+assert_eq "disabled DAT source cache invalidated" "${#DAT_ENABLED_FILES[@]}" "0"
+dat_set test enabled 1
+dat_enabled_files_fill
+assert_eq "re-enabled DAT source cache invalidated" "${#DAT_ENABLED_FILES[@]}" "1"
+assert_eq "re-enabled DAT source works" \
+  "$(dat_suggest_for_basename 'Super Mario Bros. (USA).nes')" \
+  "Super Mario Bros. (USA)/Super Mario Bros. (USA).nes"
+
+# _source_meta_key_into (subshell-free) agrees with source_meta_key.
+MAG="${TMP}/m1.magnet"
+printf '# comment\n\nmagnet:?xt=urn:btih:%s&dn=x\n' "${HEX_LOWER^^}" > "${MAG}"
+assert_eq "source_meta_key magnet" "$(source_meta_key "${MAG}" torrent)" "${HEX_LOWER}"
+_source_meta_key_into "${MAG}" torrent
+assert_eq "source_meta_key_into magnet" "${SOURCE_META_KEY}" "${HEX_LOWER}"
+MAG_PLAIN="${TMP}/Plain.Name.MAGNET"
+printf 'not a magnet\n' > "${MAG_PLAIN}"
+assert_eq "source_meta_key basename fallback" "$(source_meta_key "${MAG_PLAIN}" torrent)" "plain.name"
+assert_eq "read_magnet_uri skips comments" "$(read_magnet_uri "${MAG}")" \
+  "magnet:?xt=urn:btih:${HEX_LOWER^^}&dn=x"
+
+# Torrent meta check handles NUL bytes in real piece data and stubs.
+printf 'd4:info6:pieces\0\0binary' > "${TMP}/nul.torrent"
+assert_ok "torrent_meta_usable accepts binary torrent" torrent_meta_usable "${TMP}/nul.torrent"
+
+# aria2 log parser: CR-separated lines, last progress line wins.
+ARLOG="${TMP}/aria.log"
+printf 'noise\r[#abc 10MiB/20MiB(50%%) CN:4 SD:2 DL:1.5MiB ETA:1m2s]\r[#abc 11MiB/20MiB(55%%) CN:5 SD:3 DL:2MiB ETA:45s]\n' > "${ARLOG}"
+DL_GOT=0 DL_TOTAL=0
+_dl_parse_aria_log "${ARLOG}" 0 0
+assert_eq "aria parse got bytes" "${DL_GOT}" "11534336"
+assert_eq "aria parse total bytes" "${DL_TOTAL}" "20971520"
+assert_eq "aria parse speed" "${DL_SPEED}" "2097152"
+assert_eq "aria parse seeds" "${DL_SEEDS}" "3"
+assert_eq "aria parse peers" "${DL_PEERS}" "5"
+assert_eq "aria parse eta" "${DL_ETA}" "45"
+assert_eq "aria parse status" "${DL_STATUS}" "downloading"
+: > "${TMP}/empty.log"
+_dl_parse_aria_log "${TMP}/empty.log" 123 456
+assert_eq "aria parse fallback got" "${DL_GOT}" "123"
+assert_eq "aria parse fallback status" "${DL_STATUS}" "connecting"
+
+# Single-pass folder index rebuild: labels sorted, counts from .cnt or counted.
+IDX_CAT="${TMP}/cat_idx"
+mkdir -p "${IDX_CAT}"
+printf '%s\n' "${CATALOG_HEADER}" > "${IDX_CAT}/ddd.tsv"
+printf 'ddd\t1\t10\tNo-Intro/NES/A.nes\nddd\t2\t11\tNo-Intro/NES/B.nes\n' >> "${IDX_CAT}/ddd.tsv"
+printf '%s\n' "${CATALOG_HEADER}" > "${IDX_CAT}/eee.tsv"
+printf 'eee\t1\t20\tPSX/C.chd\n' >> "${IDX_CAT}/eee.tsv"
+printf '1\n' > "${IDX_CAT}/eee.cnt"
+CATALOG_DIR_SAVE="${CATALOG_DIR}"
+CATALOG_DIR="${IDX_CAT}"
+assert_ok "rebuild_folders_idx single pass" rebuild_folders_idx
+assert_eq "folders.idx rows sorted by label" \
+  "$(cat "${IDX_CAT}/folders.idx")" \
+  $'ddd\tNES\t2\neee\tPSX\t1'
+assert_eq "folders.idx fills missing .cnt" "$(cat "${IDX_CAT}/ddd.cnt" 2>/dev/null)" "2"
+CATALOG_DIR="${CATALOG_DIR_SAVE}"
+
 BIGLOG="${TMP}/big.log"
 head -c 2000 /dev/zero 2>/dev/null | tr '\0' 'x' > "${BIGLOG}" || printf '%02000d' 0 > "${BIGLOG}"
 rotate_log_if_big "${BIGLOG}" 1000

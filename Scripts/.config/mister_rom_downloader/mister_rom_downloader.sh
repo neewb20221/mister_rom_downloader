@@ -47,18 +47,19 @@ main_status_line() {
     # Cache the row count keyed by size/mtime: all.tsv can be huge and this
     # runs on every menu repaint.
     local acache="${CATALOG_DIR}/.all_count" astamp="" acur=""
-    if stat -c '%s %Y' "${CATALOG_DIR}/all.tsv" >/dev/null 2>&1; then
-      acur="$(stat -c '%s %Y' "${CATALOG_DIR}/all.tsv" 2>/dev/null || true)"
-    else
-      acur="$(ls -ln "${CATALOG_DIR}/all.tsv" 2>/dev/null | awk '{print $5, $6, $7, $8}')"
-    fi
-    if [[ -n "${acur}" && -f "${acache}" && "$(head -n1 "${acache}" 2>/dev/null || true)" == "${acur}" ]]; then
-      astamp="$(sed -n '2p' "${acache}" 2>/dev/null || true)"
+    local ac_line1="" ac_line2=""
+    acur="$(file_stamp_of "${CATALOG_DIR}/all.tsv")"
+    if [[ -n "${acur}" && -f "${acache}" ]]; then
+      { IFS= read -r ac_line1 || true; IFS= read -r ac_line2 || true; } < "${acache}"
+      if [[ "${ac_line1}" == "${acur}" ]]; then astamp="${ac_line2}"; fi
     fi
     if [[ "${astamp}" =~ ^[0-9]+$ ]]; then
       meta_entries="${astamp}"
     else
-      meta_entries=$(($(wc -l < "${CATALOG_DIR}/all.tsv") - 1))
+      meta_entries="$(wc -l < "${CATALOG_DIR}/all.tsv" 2>/dev/null || true)"
+      meta_entries="${meta_entries//[[:space:]]/}"
+      [[ "${meta_entries}" =~ ^[0-9]+$ ]] || meta_entries=1
+      meta_entries=$((meta_entries - 1))
       (( meta_entries < 0 )) && meta_entries=0
       if [[ -n "${acur}" ]]; then
         printf '%s\n%s\n' "${acur}" "${meta_entries}" > "${acache}.tmp.$$" 2>/dev/null \
@@ -69,10 +70,18 @@ main_status_line() {
 
   cache="${DATS_DIR}/.entry_count"
   stamp="${DATS_DIR}/.entry_stamp"
-  cur="$(ls -1 "${DATS_DIR}"/*.dat "${DATS_DIR}"/*.DAT 2>/dev/null | cksum 2>/dev/null | awk '{print $1$2}')"
-  if [[ -n "${cur}" && -f "${cache}" && -f "${stamp}" && "$(cat "${stamp}" 2>/dev/null)" == "${cur}" ]]; then
-    dat_entries="$(cat "${cache}" 2>/dev/null || echo 0)"
-  else
+  cur="$(ls -1 "${DATS_DIR}"/*.dat "${DATS_DIR}"/*.DAT 2>/dev/null | cksum 2>/dev/null || true)"
+  cur="${cur//[[:space:]]/}"
+  local dat_cached=0 c_val="" st_txt=""
+  if [[ -n "${cur}" && -f "${cache}" && -f "${stamp}" ]]; then
+    IFS= read -r st_txt < "${stamp}" || true
+    IFS= read -r c_val < "${cache}" || true
+    if [[ "${st_txt}" == "${cur}" && "${c_val}" =~ ^[0-9]+$ ]]; then
+      dat_entries="${c_val}"
+      dat_cached=1
+    fi
+  fi
+  if (( ! dat_cached )); then
     dat_entries=0
     for f in "${DATS_DIR}"/*.dat "${DATS_DIR}"/*.DAT; do
       [[ -f "${f}" ]] || continue

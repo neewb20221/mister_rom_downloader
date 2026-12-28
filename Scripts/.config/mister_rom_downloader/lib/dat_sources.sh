@@ -9,17 +9,29 @@ DAT_SOURCES_DEFAULTS="${APP_DIR}/dat_sources.defaults.conf"
 GITHUB_API="https://api.github.com"
 GITHUB_RAW="https://raw.githubusercontent.com"
 
+_dat_sources_cache_invalidate() {
+  [[ -n "${DATS_DIR:-}" ]] || return 0
+  rm -f "${DATS_DIR}/.enabled_dats.cache" \
+    "${DATS_DIR}"/.enabled_dats.cache.tmp.* 2>/dev/null || true
+}
+
 ensure_dat_sources_conf() {
   ensure_dirs
   if [[ ! -f "${DAT_SOURCES_CONF}" ]]; then
     if [[ -f "${DAT_SOURCES_DEFAULTS}" ]]; then
       cp "${DAT_SOURCES_DEFAULTS}" "${DAT_SOURCES_CONF}"
+      _dat_sources_cache_invalidate
     else
       die "missing ${DAT_SOURCES_CONF}"
     fi
   fi
-  # Repair section headers corrupted by old BusyBox awk gsub(/[\[\]]/)
-  if grep -qE '^\[\[+' "${DAT_SOURCES_CONF}" 2>/dev/null; then
+  # Repair section headers corrupted by old BusyBox awk gsub(/[\[\]]/).
+  # Pure bash scan avoids a grep fork on every DAT lookup.
+  local line bad=0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ "${line}" == \[\[* ]]; then bad=1; break; fi
+  done < "${DAT_SOURCES_CONF}"
+  if (( bad )); then
     local tmp
     tmp="$(mktemp)"
     awk '
@@ -32,38 +44,43 @@ ensure_dat_sources_conf() {
       { print }
     ' "${DAT_SOURCES_CONF}" > "${tmp}"
     mv "${tmp}" "${DAT_SOURCES_CONF}"
+    _dat_sources_cache_invalidate
   fi
 }
 
 dat_source_ids() {
   ensure_dat_sources_conf
-  awk '
-    /^\[/ {
-      line=$0
-      gsub(/[][]/, "", line)
-      if (line != "") print line
-    }
-  ' "${DAT_SOURCES_CONF}"
+  local line sec
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ "${line}" == \[* ]] || continue
+    line="${line%$'\r'}"
+    sec="${line#\[}"
+    sec="${sec%\]}"
+    sec="${sec//[/}"
+    sec="${sec//]/}"
+    [[ -n "${sec}" ]] && printf '%s\n' "${sec}"
+  done < "${DAT_SOURCES_CONF}"
 }
 
 dat_get() {
-  local id="$1" key="$2"
+  local id="$1" key="$2" line insec=0
   ensure_dat_sources_conf
-  awk -v id="${id}" -v key="${key}" '
-    BEGIN { insec=0 }
-    /^\[/ {
-      line=$0
-      gsub(/[][]/, "", line)
-      insec = (line == id)
-      next
-    }
-    insec && index($0, key "=") == 1 {
-      sub("^[^=]*=", "")
-      gsub(/\r/, "")
-      print
-      exit
-    }
-  ' "${DAT_SOURCES_CONF}"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    if [[ "${line}" == \[* ]]; then
+      local sec="${line#\[}"
+      sec="${sec%\]}"
+      sec="${sec//[/}"
+      sec="${sec//]/}"
+      if [[ "${sec}" == "${id}" ]]; then insec=1; else insec=0; fi
+      continue
+    fi
+    if (( insec )) && [[ "${line}" == "${key}="* ]]; then
+      printf '%s\n' "${line#*=}"
+      return 0
+    fi
+  done < "${DAT_SOURCES_CONF}"
+  return 0
 }
 
 dat_set() {
@@ -93,6 +110,8 @@ dat_set() {
     }
   ' "${DAT_SOURCES_CONF}" > "${tmp}"
   mv "${tmp}" "${DAT_SOURCES_CONF}"
+  _dat_sources_cache_invalidate
+  if declare -F _dat_index_invalidate >/dev/null 2>&1; then _dat_index_invalidate; fi
 }
 
 # File-backed GitHub folder cache (bash $(...) subshells cannot keep RAM globals).
@@ -279,7 +298,8 @@ update_one_source() {
       remote="${DAT_RESOLVE_NAME}"
       remote_sha="${DAT_RESOLVE_SHA:-}"
       log "[${id}] remote=${remote} size=${DAT_RESOLVE_SIZE:-?} sha=${remote_sha:-?}"
-      local_sz="$(wc -c < "${dest}" 2>/dev/null | tr -d ' ' || true)"
+      local_sz="$(wc -c < "${dest}" 2>/dev/null || true)"
+      local_sz="${local_sz//[[:space:]]/}"
       size_matches=0
       if [[ -n "${DAT_RESOLVE_SIZE}" && "${DAT_RESOLVE_SIZE}" =~ ^[0-9]+$ && "${local_sz}" == "${DAT_RESOLVE_SIZE}" ]]; then
         size_matches=1
@@ -322,6 +342,7 @@ update_one_source() {
     return 3
   fi
   mv -f "${tmp}" "${dest}"
+  if declare -F _dat_index_invalidate >/dev/null 2>&1; then _dat_index_invalidate; fi
   if [[ -n "${remote_sha}" ]]; then
     printf '%s\n' "${remote_sha}" > "${shafile}" 2>/dev/null || true
   else
@@ -331,33 +352,61 @@ update_one_source() {
   return 0
 }
 
-enabled_dat_files() {
+# Fill DAT_ENABLED_FILES with existing enabled DAT paths (no subshell).
+# Parsed INI list is cached in DATS_DIR keyed by conf mtime so per-file DAT
+# lookups do not spawn awk/grep each time. Any code that edits the conf
+# calls _dat_sources_cache_invalidate; external edits are caught by -nt.
+DAT_ENABLED_FILES=()
+dat_enabled_files_fill() {
+  DAT_ENABLED_FILES=()
   ensure_dat_sources_conf
-  local local_name path
-  # Parse the INI once (awk) instead of one awk per source/key: this runs on
-  # every DAT lookup.
-  while IFS= read -r local_name; do
+  local cache="${DATS_DIR}/.enabled_dats.cache"
+  local tf local_name path
+  if [[ ! -f "${cache}" || "${DAT_SOURCES_CONF}" -nt "${cache}" ]]; then
+    tf="${cache}.tmp.$$"
+    if awk '
+      function flush() {
+        if (en && loc != "") print loc
+        en = 0
+        loc = ""
+      }
+      /^\[/ { flush(); next }
+      /^enabled=/ { en = ($0 == "enabled=1"); next }
+      /^local=/ {
+        loc = $0
+        sub(/^local=/, "", loc)
+        gsub(/\r/, "", loc)
+        next
+      }
+      END { flush() }
+    ' "${DAT_SOURCES_CONF}" > "${tf}" 2>/dev/null; then
+      mv -f "${tf}" "${cache}" 2>/dev/null || rm -f "${tf}" 2>/dev/null || true
+    else
+      rm -f "${tf}" 2>/dev/null || true
+    fi
+  fi
+  [[ -f "${cache}" ]] || return 0
+  while IFS= read -r local_name || [[ -n "${local_name}" ]]; do
     [[ -n "${local_name}" ]] || continue
-    local_name="$(safe_relpath "${local_name}" 2>/dev/null || true)"
+    if declare -F _safe_relpath_set >/dev/null 2>&1; then
+      _safe_relpath_set "${local_name}" || continue
+      local_name="${SAFE_RELPATH_RESULT}"
+    else
+      local_name="$(safe_relpath "${local_name}" 2>/dev/null || true)"
+    fi
     [[ -n "${local_name}" ]] || continue
     path="${DATS_DIR}/${local_name}"
-    [[ -f "${path}" ]] && printf '%s\n' "${path}"
-  done < <(awk '
-    function flush() {
-      if (en && loc != "") print loc
-      en = 0
-      loc = ""
-    }
-    /^\[/ { flush(); next }
-    /^enabled=/ { en = ($0 == "enabled=1"); next }
-    /^local=/ {
-      loc = $0
-      sub(/^local=/, "", loc)
-      gsub(/\r/, "", loc)
-      next
-    }
-    END { flush() }
-  ' "${DAT_SOURCES_CONF}" 2>/dev/null)
+    [[ -f "${path}" ]] && DAT_ENABLED_FILES+=("${path}")
+  done < "${cache}"
+  return 0
+}
+
+enabled_dat_files() {
+  dat_enabled_files_fill
+  local p
+  for p in "${DAT_ENABLED_FILES[@]}"; do
+    printf '%s\n' "${p}"
+  done
 }
 
 github_list_dat_names() {
@@ -476,6 +525,7 @@ dat_append_section() {
       echo "${kv}"
     done
   } >> "${DAT_SOURCES_CONF}"
+  _dat_sources_cache_invalidate
 }
 
 dat_move_source() {
@@ -521,6 +571,7 @@ dat_move_source() {
   } > "${tmp}.2"
   mv "${tmp}.2" "${DAT_SOURCES_CONF}"
   rm -f "${tmp}"
+  _dat_sources_cache_invalidate
 }
 
 dat_download_with_progress() {
@@ -533,7 +584,8 @@ dat_download_with_progress() {
     dest="${DATS_DIR}/${local_name}"
     # Show approximate size hint from previous file if present
     if [[ -f "${dest}" ]]; then
-      sz="$(wc -c < "${dest}" 2>/dev/null | tr -d ' ')"
+      sz="$(wc -c < "${dest}" 2>/dev/null || true)"
+      sz="${sz//[[:space:]]/}"
       if [[ "${sz}" =~ ^[0-9]+$ ]] && (( sz > 0 )); then
         if (( sz >= 1048576 )); then
           label+=" (~$((sz / 1048576)) MB)"
@@ -558,6 +610,7 @@ clear_downloaded_dat_files() {
     rm -f "${f}"
   done
   rm -f "${DATS_DIR}/.entry_count" "${DATS_DIR}/.entry_stamp"
+  if declare -F _dat_index_invalidate >/dev/null 2>&1; then _dat_index_invalidate; fi
 }
 
 update_enabled_dats() {

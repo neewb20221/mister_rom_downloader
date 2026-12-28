@@ -131,12 +131,15 @@ _dat_index_paths() {
   DAT_IDX_OK="${DAT_IDX_PREFIX}.ok"
 }
 
+# In-process readiness cache for this shell (subshell lookups start empty, so
+# a DAT changed between top-level calls is still detected via the stamp file).
+declare -A _DAT_IDX_CACHE=()
+_dat_index_invalidate() {
+  _DAT_IDX_CACHE=()
+}
+
 _dat_index_stamp_of() {
-  local dat="$1"
-  if stat -c '%s %Y' -- "${dat}" 2>/dev/null; then
-    return 0
-  fi
-  ls -ln -- "${dat}" 2>/dev/null | awk '{print $5, $6, $7, $8}'
+  file_stamp_of "$1"
 }
 
 # Build all bucket files in a temp dir, then swap them in atomically enough:
@@ -214,10 +217,14 @@ _dat_index_build() {
 _dat_index_ensure() {
   local dat="$1" cur stamp=""
   _dat_index_paths "${dat}"
+  if [[ -n "${_DAT_IDX_CACHE[${dat}]+x}" && -f "${DAT_IDX_OK}" ]]; then
+    return 0
+  fi
   cur="$(_dat_index_stamp_of "${dat}")"
   if [[ -n "${cur}" && -f "${DAT_IDX_OK}" && -f "${DAT_IDX_STAMP}" ]] \
     && IFS= read -r stamp < "${DAT_IDX_STAMP}" 2>/dev/null \
     && [[ "${stamp}" == "${cur}" ]]; then
+    _DAT_IDX_CACHE["${dat}"]=1
     return 0
   fi
   _dat_index_build "${dat}" "${DAT_IDX_PREFIX}" || return 1
@@ -225,13 +232,35 @@ _dat_index_ensure() {
     && mv -f "${DAT_IDX_STAMP}.tmp.$$" "${DAT_IDX_STAMP}" 2>/dev/null || return 1
   : > "${DAT_IDX_OK}.tmp.$$" \
     && mv -f "${DAT_IDX_OK}.tmp.$$" "${DAT_IDX_OK}" 2>/dev/null || return 1
+  _DAT_IDX_CACHE["${dat}"]=1
   return 0
 }
 
-# Print the raw name-index line:
-#   "" <lower-name> <crc> <rom-name> <size> <game-path>
-_dat_index_find_name_line() {
+# Fill DATS_LIST with enabled DATs (or all *.dat fallback) without subshells.
+DATS_LIST=()
+_dat_collect_enabled_dats() {
+  DATS_LIST=()
+  if declare -F dat_enabled_files_fill >/dev/null 2>&1; then
+    dat_enabled_files_fill
+    DATS_LIST=("${DAT_ENABLED_FILES[@]}")
+  elif declare -F enabled_dat_files >/dev/null 2>&1; then
+    local dat
+    while IFS= read -r dat; do
+      [[ -n "${dat}" ]] && DATS_LIST+=("${dat}")
+    done < <(enabled_dat_files || true)
+  fi
+  if [[ ${#DATS_LIST[@]} -eq 0 ]]; then
+    shopt -s nullglob
+    DATS_LIST=("${DATS_DIR}"/*.dat "${DATS_DIR}"/*.DAT)
+  fi
+}
+
+# Look up raw name-index line into DAT_FOUND_LINE (no subshell for stdout).
+# Line format: "" <lower-name> <crc> <rom-name> <size> <game-path>
+DAT_FOUND_LINE=""
+_dat_index_lookup_name() {
   local dat="$1" rom_name="$2" base low stem lowstem line ext bf b
+  DAT_FOUND_LINE=""
   _dat_index_ensure "${dat}" || return 1
   base="${rom_name##*/}"
   low="${base,,}"
@@ -256,7 +285,13 @@ _dat_index_find_name_line() {
     fi
   fi
   [[ -n "${line}" ]] || return 1
-  printf '%s\n' "${line}"
+  DAT_FOUND_LINE="${line}"
+  return 0
+}
+
+_dat_index_find_name_line() {
+  _dat_index_lookup_name "$1" "$2" || return 1
+  printf '%s\n' "${DAT_FOUND_LINE}"
 }
 
 # Print game path for a rom/archive basename using the cached index.
@@ -279,21 +314,17 @@ _dat_index_find_name() {
 # Print "<crc>\t<size>\t<game>" for a basename from the first enabled DAT hit.
 dat_expected_meta_for_basename() {
   local base="$1" dat line
-  local -a dats=()
-  if declare -F enabled_dat_files >/dev/null 2>&1; then
-    while IFS= read -r dat; do
-      [[ -n "${dat}" ]] && dats+=("${dat}")
-    done < <(enabled_dat_files || true)
-  fi
-  if [[ ${#dats[@]} -eq 0 ]]; then
-    shopt -s nullglob
-    dats=("${DATS_DIR}"/*.dat "${DATS_DIR}"/*.DAT)
-  fi
   local key crc rom rsz game
-  for dat in "${dats[@]}"; do
+  _dat_collect_enabled_dats
+  [[ ${#DATS_LIST[@]} -gt 0 ]] || return 1
+  for dat in "${DATS_LIST[@]}"; do
     [[ -f "${dat}" ]] || continue
-    _dat_index_ensure "${dat}" 2>/dev/null || continue
-    line="$(_dat_index_find_name_line "${dat}" "${base}" 2>/dev/null || true)"
+    line=""
+    if _dat_index_ensure "${dat}" 2>/dev/null; then
+      if _dat_index_lookup_name "${dat}" "${base}" 2>/dev/null; then
+        line="${DAT_FOUND_LINE}"
+      fi
+    fi
     [[ -n "${line}" ]] || continue
     line="${line#$'\t'}"
     IFS=$'\t' read -r key crc rom rsz game <<< "${line}" || return 1
@@ -309,7 +340,8 @@ dat_expected_meta_for_basename() {
 verify_placed_file_against_dat() {
   local file="$1" base meta exp_crc exp_size exp_game got_crc="" got_size="" max_crc=$((512 * 1024 * 1024))
   [[ -f "${file}" ]] || return 0
-  base="$(safe_basename "${file}")"
+  _safe_basename_set "${file}"
+  base="${SAFE_BASENAME_RESULT}"
   meta="$(dat_expected_meta_for_basename "${base}" 2>/dev/null || true)"
   [[ -n "${meta}" ]] || return 0
   IFS=$'\t' read -r exp_crc exp_size exp_game <<< "${meta}"
@@ -321,7 +353,8 @@ verify_placed_file_against_dat() {
       got_crc="${got_crc,,}"
       ;;
     *)
-      got_size="$(wc -c < "${file}" 2>/dev/null | tr -d '[:space:]' || true)"
+      got_size="$(wc -c < "${file}" 2>/dev/null || true)"
+      got_size="${got_size//[[:space:]]/}"
       if [[ "${got_size}" =~ ^[0-9]+$ ]] && (( got_size <= max_crc )); then
         got_crc="$(file_crc32_stream "${file}" 2>/dev/null || true)"
       fi
@@ -341,9 +374,11 @@ verify_placed_file_against_dat() {
   return 0
 }
 
-# Print crc + rom name + game path for a CRC using the cached index.
-_dat_index_find_crc() {
+# Look up crc-index row into DAT_FOUND_CRC_LINE (no subshell).
+DAT_FOUND_CRC_LINE=""
+_dat_index_lookup_crc() {
   local dat="$1" crc="$2" line bf b
+  DAT_FOUND_CRC_LINE=""
   _dat_index_ensure "${dat}" || return 1
   crc="${crc,,}"
   b="${crc:0:1}"
@@ -351,31 +386,38 @@ _dat_index_find_crc() {
   bf="${DAT_IDX_PREFIX}.crc.${b}.tsv"
   line="$(grep -m1 -F -- $'\t'"${crc}"$'\t' "${bf}" 2>/dev/null || true)"
   [[ -n "${line}" ]] || return 1
-  printf '%s\n' "${line#?}"
+  DAT_FOUND_CRC_LINE="${line#?}"
+  return 0
+}
+
+# Print crc + rom name + game path for a CRC using the cached index.
+_dat_index_find_crc() {
+  _dat_index_lookup_crc "$1" "$2" || return 1
+  printf '%s\n' "${DAT_FOUND_CRC_LINE}"
 }
 
 # Look up basename in enabled DAT files. Prints relative path under games/.
 # For .zip/.7z/? matches DAT by the name inside (stem), not the archive extension.
 dat_suggest_for_basename() {
   local base="$1"
-  local dat suggest="" plat=""
-  local -a dats=()
+  local dat suggest="" plat="" line _key crc rom rsz game
+  _dat_collect_enabled_dats
+  [[ ${#DATS_LIST[@]} -gt 0 ]] || return 1
 
-  if declare -F enabled_dat_files >/dev/null 2>&1; then
-    while IFS= read -r dat; do
-      [[ -n "${dat}" ]] && dats+=("${dat}")
-    done < <(enabled_dat_files || true)
-  fi
-  if [[ ${#dats[@]} -eq 0 ]]; then
-    shopt -s nullglob
-    dats=("${DATS_DIR}"/*.dat "${DATS_DIR}"/*.DAT)
-  fi
-  [[ ${#dats[@]} -gt 0 ]] || return 1
-
-  for dat in "${dats[@]}"; do
+  for dat in "${DATS_LIST[@]}"; do
     [[ -f "${dat}" ]] || continue
+    suggest=""
     if _dat_index_ensure "${dat}" 2>/dev/null; then
-      suggest="$(_dat_index_find_name "${dat}" "${base}" 2>/dev/null || true)"
+      if _dat_index_lookup_name "${dat}" "${base}" 2>/dev/null; then
+        line="${DAT_FOUND_LINE#$'\t'}"
+        if IFS=$'\t' read -r _key crc rom rsz game <<< "${line}"; then
+          if [[ "${rom}" == *[\\/]* ]]; then
+            [[ -n "${rom}" ]] && suggest="${rom}"
+          elif [[ -n "${game}" ]]; then
+            suggest="${game}"
+          fi
+        fi
+      fi
     else
       suggest="$(_dat_find_game_for_rom_name "${dat}" "${base}" || true)"
     fi
@@ -421,31 +463,21 @@ PY
 # Look up crc="XXXXXXXX" in DATs. $2 = basename to keep as filename in target.
 dat_suggest_by_crc() {
   local crc="$1" base="${2:-}"
-  local dat ln suggest plat rom_name
-  local -a dats=()
+  local dat ln suggest plat rom_name hit
   crc="${crc,,}"
   crc="${crc#0x}"
   [[ "${crc}" =~ ^[0-9a-f]{8}$ ]] || return 1
 
-  if declare -F enabled_dat_files >/dev/null 2>&1; then
-    while IFS= read -r dat; do
-      [[ -n "${dat}" ]] && dats+=("${dat}")
-    done < <(enabled_dat_files || true)
-  fi
-  if [[ ${#dats[@]} -eq 0 ]]; then
-    shopt -s nullglob
-    dats=("${DATS_DIR}"/*.dat "${DATS_DIR}"/*.DAT)
-  fi
-  [[ ${#dats[@]} -gt 0 ]] || return 1
+  _dat_collect_enabled_dats
+  [[ ${#DATS_LIST[@]} -gt 0 ]] || return 1
 
-  local hit
-  for dat in "${dats[@]}"; do
+  for dat in "${DATS_LIST[@]}"; do
     [[ -f "${dat}" ]] || continue
     rom_name=""
     suggest=""
     if _dat_index_ensure "${dat}" 2>/dev/null; then
-      hit="$(_dat_index_find_crc "${dat}" "${crc}" 2>/dev/null || true)"
-      if [[ -n "${hit}" ]]; then
+      if _dat_index_lookup_crc "${dat}" "${crc}" 2>/dev/null; then
+        hit="${DAT_FOUND_CRC_LINE}"
         IFS=$'\t' read -r _crc rom_name suggest <<< "${hit}" || true
       fi
     else
@@ -459,7 +491,7 @@ dat_suggest_by_crc() {
       suggest="${rom_name}"
     fi
     [[ -n "${suggest}" ]] || continue
-    [[ -n "${base}" ]] || base="$(basename "${rom_name}")"
+    [[ -n "${base}" ]] || base="$(safe_basename "${rom_name}")"
     plat="$(dat_platform_hint "${dat}")"
     _dat_format_target "${base}" "${suggest}" "${plat}" && return 0
   done
@@ -522,7 +554,8 @@ _archive_zip_uncompressed_bytes() {
   n="$(unzip -l "${file}" 2>/dev/null | tail -n1 | awk '{print $1}')"
   [[ "${n}" =~ ^[0-9]+$ ]] || n=0
   if (( n < 1 )); then
-    n="$(wc -c < "${file}" 2>/dev/null | tr -d '[:space:]')"
+    n="$(wc -c < "${file}" 2>/dev/null || true)"
+    n="${n//[[:space:]]/}"
     [[ "${n}" =~ ^[0-9]+$ ]] || n=0
   fi
   printf '%s' "${n}"
@@ -719,7 +752,8 @@ offer_extract_placed_archive() {
 resolve_download_target() {
   local path="$1"
   local base ext core suggested
-  base="$(safe_basename "${path}")"
+  _safe_basename_set "${path}"
+  base="${SAFE_BASENAME_RESULT}"
   RESOLVE_TARGET=""
   RESOLVE_SOURCE=""
   RESOLVE_ABS=""
@@ -738,7 +772,9 @@ resolve_download_target() {
       RESOLVE_SOURCE="inbox"
     fi
   fi
-  if ! RESOLVE_TARGET="$(safe_relpath "${RESOLVE_TARGET}" 2>/dev/null)"; then
+  if _safe_relpath_set "${RESOLVE_TARGET}"; then
+    RESOLVE_TARGET="${SAFE_RELPATH_RESULT}"
+  else
     RESOLVE_TARGET="_Inbox/${base}"
     RESOLVE_SOURCE="inbox"
   fi
@@ -749,7 +785,8 @@ resolve_download_target() {
 manual_core_for() {
   local path="$1"
   local base core
-  base="$(safe_basename "${path}")"
+  _safe_basename_set "${path}"
+  base="${SAFE_BASENAME_RESULT}"
   echo
   log "File: ${path}"
   if [[ -f "${CORES_FILE}" ]]; then
@@ -778,7 +815,8 @@ map_queue() {
       printf '%s\t%s\t%s\t%s\t%s\n' "${hash}" "${idx}" "${size}" "${path}" "${target}" >> "${tmp}"
       continue
     fi
-    base="$(safe_basename "${path}")"
+    _safe_basename_set "${path}"
+    base="${SAFE_BASENAME_RESULT}"
     suggested="$(dat_suggest_for_basename "${base}" || true)"
     if [[ -z "${suggested}" ]]; then
       resolve_download_target "${path}" >/dev/null || true

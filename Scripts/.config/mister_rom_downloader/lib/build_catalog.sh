@@ -105,12 +105,14 @@ _catalog_phase_label() {
 }
 
 # Rebuild all.tsv from per-hash shards (skips empty / header-only safely).
+# One awk pass over all shards instead of tail+wait per shard (hundreds of
+# shards on MiSTer SD); still backgrounded so Esc/B can cancel.
 # Return 0 ok, 2 cancelled.
 rebuild_all_tsv_from_shards() {
   local out="${CATALOG_DIR}/all.tsv" tmp="${CATALOG_DIR}/.all.tsv.tmp.$$"
   local tsv base pid wr
   local -a shards=()
-  local total cur=0 use_ui=0
+  local total use_ui=0
   ensure_dirs
   shopt -s nullglob
   for tsv in "${CATALOG_DIR}"/*.tsv; do
@@ -128,23 +130,19 @@ rebuild_all_tsv_from_shards() {
     rm -f "${tmp}" 2>/dev/null || true
     return 1
   fi
-  for tsv in "${shards[@]}"; do
-    cur=$((cur + 1))
-    base="${tsv##*/}"
+  if (( total > 0 )); then
     if (( use_ui )); then
       if [[ "${UI_PROGRESS_ACTIVE:-0}" != "1" ]]; then
-        ui_progress_paint "Build Catalog" "${cur}" "${total}" "Merging ${base}"
+        ui_progress_paint "Build Catalog" 0 "${total}" "Merging ${total} shard(s)..."
       else
-        # Keep overall item counts if caller already painted a parent bar
-        _catalog_phase_label "Merging ${cur}/${total}: ${base}"
+        _catalog_phase_label "Merging ${total} shard(s)..."
       fi
       if ui_user_wants_abort; then
         rm -f "${tmp}" 2>/dev/null || true
         return 2
       fi
     fi
-    # Large shards: append in background so Esc/B still works
-    tail -n +2 "${tsv}" >> "${tmp}" &
+    awk 'FNR > 1' "${shards[@]}" >> "${tmp}" &
     pid=$!
     _catalog_wait_bg "${pid}"
     wr=$?
@@ -153,11 +151,11 @@ rebuild_all_tsv_from_shards() {
       return 2
     fi
     if (( wr != 0 )); then
-      warn "failed merging catalog shard ${base}"
+      warn "failed merging catalog shards"
       rm -f "${tmp}" 2>/dev/null || true
       return 1
     fi
-  done
+  fi
   if ! mv -f "${tmp}" "${out}"; then
     rm -f "${tmp}" 2>/dev/null || true
     return 1
@@ -175,10 +173,17 @@ catalog_one() {
 
   # Incremental sync: keep existing shard, do not re-run aria2 --show-files.
   # Shards are written atomically, so any non-empty shard is complete.
-  if [[ "${CATALOG_SKIP_EXISTING:-0}" == "1" && -s "${out}" ]] \
-    && grep -q "^${hash}"$'\t' "${out}" 2>/dev/null; then
-    log "catalog exists: ${out}"
-    return 0
+  # Pure bash check of the first data row avoids a grep fork per shard.
+  if [[ "${CATALOG_SKIP_EXISTING:-0}" == "1" && -s "${out}" ]]; then
+    local _hdr="" _first=""
+    {
+      IFS= read -r _hdr || true
+      IFS= read -r _first || true
+    } < "${out}"
+    if [[ "${_first%%$'\t'*}" == "${hash}" ]]; then
+      log "catalog exists: ${out}"
+      return 0
+    fi
   fi
 
   log "indexing ${base} ..."
@@ -188,31 +193,33 @@ catalog_one() {
   (( rc == 2 )) && return 2
   (( rc != 0 )) && return 1
 
-  # awk parse of huge --show-files can take minutes — must stay abortable
+  # awk parse of huge --show-files can take minutes — must stay abortable.
+  # Write header + rows straight to the temp shard (no body file + cat copy).
   _catalog_phase_label "Parsing ${base}"
-  local body="${out}.body.$$" tmp="${out}.tmp.$$"
-  rm -f "${body}" "${tmp}"
+  local tmp="${out}.tmp.$$" count
+  rm -f "${tmp}"
   # Background the awk process itself (not a bash function) so kill stops it
-  awk -v hash="${hash}" "${CATALOG_PARSE_AWK}" "${raw}" > "${body}" &
+  awk -v hash="${hash}" -v hdr="${CATALOG_HEADER}" \
+    "BEGIN { print hdr }${CATALOG_PARSE_AWK}" "${raw}" > "${tmp}" &
   pid=$!
   _catalog_wait_bg "${pid}"
   wr=$?
   if (( wr == 2 )); then
-    rm -f "${body}" "${tmp}" 2>/dev/null || true
+    rm -f "${tmp}" 2>/dev/null || true
     return 2
   fi
-  if (( wr != 0 )) || [[ ! -s "${body}" ]]; then
-    rm -f "${body}" "${tmp}" "${CATALOG_DIR}/${hash}.cnt" 2>/dev/null || true
+  if (( wr != 0 )); then
+    rm -f "${tmp}" "${CATALOG_DIR}/${hash}.cnt" 2>/dev/null || true
     return 1
   fi
-  local count
-  count="$(wc -l < "${body}" | tr -d '[:space:]')"
+  count="$(wc -l < "${tmp}" 2>/dev/null || true)"
+  count="${count//[[:space:]]/}"
   [[ "${count}" =~ ^[0-9]+$ ]] || count=0
-  {
-    printf '%s\n' "${CATALOG_HEADER}"
-    cat "${body}"
-  } > "${tmp}" || { rm -f "${body}" "${tmp}" 2>/dev/null || true; return 1; }
-  rm -f "${body}" 2>/dev/null || true
+  if (( count < 2 )); then
+    rm -f "${tmp}" "${CATALOG_DIR}/${hash}.cnt" 2>/dev/null || true
+    return 1
+  fi
+  count=$((count - 1))
   mv -f "${tmp}" "${out}" || { rm -f "${tmp}" 2>/dev/null || true; return 1; }
   printf '%s\n' "${count}" > "${CATALOG_DIR}/${hash}.cnt.tmp.$$" \
     && mv -f "${CATALOG_DIR}/${hash}.cnt.tmp.$$" "${CATALOG_DIR}/${hash}.cnt"
@@ -269,63 +276,103 @@ _catalog_label_from_path() {
 # O(1) per torrent: path from line 2 only, count from .cnt (no full TSV scan).
 # Return 0 ok, 2 cancelled
 rebuild_folders_idx() {
-  local out="${CATALOG_DIR}/folders.idx" tmp tsv base hash path count label cntf
+  local out="${CATALOG_DIR}/folders.idx" tmp tsv base pid wr
   local -a shards=()
-  local total cur=0 use_ui=0 pid wr
+  local total use_ui=0
   ensure_dirs
   tmp="$(mktemp)"
   : > "${tmp}"
   shopt -s nullglob
   for tsv in "${CATALOG_DIR}"/*.tsv; do
-    base="$(basename "${tsv}")"
+    base="${tsv##*/}"
     [[ "${base}" == "all.tsv" ]] && continue
     shards+=("${tsv}")
   done
   total=${#shards[@]}
   [[ "${UI_ACTIVE:-0}" == "1" ]] && use_ui=1
 
-  for tsv in "${shards[@]}"; do
-    cur=$((cur + 1))
-    base="$(basename "${tsv}")"
-    hash="${base%.tsv}"
-    hash="${hash,,}"
+  # One awk pass handles every shard: reads only header+first row, uses .cnt
+  # or counts lines once in awk, and mirrors _catalog_label_from_path().
+  # Avoids 3-4 forks per shard (basename/awk/tr/wc) on MiSTer.
+  if (( total > 0 )); then
     if (( use_ui )); then
-      _catalog_phase_label "Folder index ${cur}/${total}"
+      _catalog_phase_label "Folder index (${total} torrents)..."
       if ui_user_wants_abort; then
         rm -f "${tmp}"
         return 2
       fi
-      ui_activity_tick
     fi
-    # Fast: only first data row (line 2). Never scan whole shard.
-    path="$(awk -F'\t' 'NR==2 { print $4; exit }' "${tsv}" 2>/dev/null || true)"
-    cntf="${CATALOG_DIR}/${hash}.cnt"
-    count=""
-    if [[ -f "${cntf}" ]]; then
-      count="$(tr -d '[:space:]' < "${cntf}" 2>/dev/null || true)"
+    LC_ALL=C awk -v dir="${CATALOG_DIR}" '
+      function top_label(p,   a, b, c, lab) {
+        sub(/^\.\//, "", p)
+        if (p == "") return "(root)"
+        if (index(p, "/") == 0) return p
+        a = p; sub(/\/.*/, "", a)
+        b = p; sub(/^[^\/]*\//, "", b)
+        if (index(b, "/") > 0) {
+          c = b; sub(/\/.*/, "", c)
+          if (c ~ /^(No-Intro|Redump|TOSEC|GoodSets|Non-Redump)$/ || c ~ /^No-Intro_/ || c == "Unofficial") {
+            sub(/^[^\/]*\//, "", b)
+            if (index(b, "/") > 0) { lab = b; sub(/\/.*/, "", lab) }
+            else { lab = b; sub(/\.[^.\/]*$/, "", lab) }
+            return lab
+          }
+          return c
+        }
+        return a
+      }
+      BEGIN {
+        for (i = 1; i < ARGC; i++) {
+          tsv = ARGV[i]
+          h = tsv
+          sub(/^.*\//, "", h)
+          sub(/\.tsv$/, "", h)
+          h = tolower(h)
+          path = ""
+          has = 0
+          opened = 0
+          if ((getline hdr < tsv) > 0) {
+            opened = 1
+            if ((getline row < tsv) > 0) {
+              has = 1
+              split(row, f, "\t")
+              path = f[4]
+              gsub(/\r/, "", path)
+            }
+          }
+          cnt = ""
+          cntf = dir "/" h ".cnt"
+          if ((getline c < cntf) > 0) {
+            gsub(/[ \t\r\n]/, "", c)
+            if (c ~ /^[0-9]+$/) cnt = c
+          }
+          close(cntf)
+          if (cnt == "") {
+            m = 0
+            if (opened) { while ((getline _ < tsv) > 0) m++ }
+            cnt = m + has
+            printf "%s\n", cnt > cntf
+            close(cntf)
+          }
+          if (opened) close(tsv)
+          print h "\t" top_label(path) "\t" cnt
+        }
+        exit 0
+      }
+    ' "${shards[@]}" > "${tmp}" 2>/dev/null &
+    pid=$!
+    _catalog_wait_bg "${pid}"
+    wr=$?
+    if (( wr == 2 )); then
+      rm -f "${tmp}"
+      return 2
     fi
-    if [[ ! "${count}" =~ ^[0-9]+$ ]]; then
-      # Fallback once: line count in background (large shards on SD)
-      if (( use_ui )); then
-        _catalog_phase_label "Counting ${cur}/${total}"
-      fi
-      wc -l < "${tsv}" > "${tmp}.wc" 2>/dev/null &
-      pid=$!
-      _catalog_wait_bg "${pid}"
-      wr=$?
-      if (( wr == 2 )); then
-        rm -f "${tmp}" "${tmp}.wc"
-        return 2
-      fi
-      count="$(tr -d '[:space:]' < "${tmp}.wc" 2>/dev/null || true)"
-      rm -f "${tmp}.wc"
-      [[ "${count}" =~ ^[0-9]+$ ]] || count=1
-      (( count > 0 )) && count=$((count - 1))
-      printf '%s\n' "${count}" > "${cntf}"
+    if (( wr != 0 )); then
+      rm -f "${tmp}"
+      warn "failed building folder index"
+      return 1
     fi
-    label="$(_catalog_label_from_path "${path}")"
-    printf '%s\t%s\t%s\n' "${hash}" "${label}" "${count}" >> "${tmp}"
-  done
+  fi
 
   if [[ ! -s "${tmp}" ]]; then
     : > "${out}.tmp.$$" && mv -f "${out}.tmp.$$" "${out}" || rm -f "${out}.tmp.$$" 2>/dev/null || true

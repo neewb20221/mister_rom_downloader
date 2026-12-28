@@ -15,7 +15,7 @@ catalog_is_empty() {
   local f
   for f in "${CATALOG_DIR}"/*.tsv; do
     [[ -f "${f}" ]] || continue
-    [[ "$(basename "${f}")" == "all.tsv" ]] && continue
+    [[ "${f##*/}" == "all.tsv" ]] && continue
     return 1
   done
   [[ -f "${CATALOG_DIR}/folders.idx" ]] && return 1
@@ -150,7 +150,8 @@ search_load_folders_idx() {
       tsv="${CATALOG_DIR}/${hash}.tsv"
       nlines=0
       if [[ -f "${tsv}" ]]; then
-        nlines="$(wc -l < "${tsv}" 2>/dev/null | tr -d '[:space:]')"
+        nlines="$(wc -l < "${tsv}" 2>/dev/null || true)"
+        nlines="${nlines//[[:space:]]/}"
         [[ "${nlines}" =~ ^[0-9]+$ ]] || nlines=0
         (( nlines > 0 )) && nlines=$((nlines - 1))
       fi
@@ -243,7 +244,11 @@ search_ensure_children() {
   mv -f "${out}.partial" "${out}"
   printf '%s' "${SEARCH_FILTER_Q}" > "${keyf}"
   # Refresh count from cache for UI (N)
-  SEARCH_HASH_COUNT["${h}"]="$(wc -l < "${out}" | tr -d '[:space:]')"
+  local _n
+  _n="$(wc -l < "${out}" 2>/dev/null || true)"
+  _n="${_n//[[:space:]]/}"
+  [[ "${_n}" =~ ^[0-9]+$ ]] || _n=0
+  SEARCH_HASH_COUNT["${h}"]="${_n}"
   return 0
 }
 
@@ -530,7 +535,9 @@ search_update_stats() {
   SEARCH_STAT_FOLDERS=${#SEARCH_FOLDER_ORDER[@]}
   SEARCH_STAT_FILES=0
   for h in "${SEARCH_FOLDER_ORDER[@]}"; do
-    n="$(search_folder_count "${h}")"
+    # Direct associative-array lookup: no subshell per folder (hundreds).
+    n="${SEARCH_HASH_COUNT[${h}]:-0}"
+    [[ "${n}" =~ ^[0-9]+$ ]] || n=0
     SEARCH_STAT_FILES=$((SEARCH_STAT_FILES + n))
   done
 }
@@ -558,15 +565,16 @@ search_folder_browser() {
     return 1
   fi
   label="${SEARCH_HASH_LABEL[${h}]:-${h}}"
-  total="$(search_folder_count "${h}")"
+  total="${SEARCH_HASH_COUNT[${h}]:-0}"
+  [[ "${total}" =~ ^[0-9]+$ ]] || total=0
   if (( total < 1 )); then
     ui_activity_tick
-    if [[ "${skip}" == "1" ]]; then
-      total=$(($(wc -l < "${src}" | tr -d '[:space:]') - 1))
-    else
-      total="$(wc -l < "${src}" | tr -d '[:space:]')"
-    fi
+    total="$(wc -l < "${src}" 2>/dev/null || true)"
+    total="${total//[[:space:]]/}"
     [[ "${total}" =~ ^[0-9]+$ ]] || total=0
+    if [[ "${skip}" == "1" ]]; then
+      (( total > 0 )) && total=$((total - 1))
+    fi
     (( total < 0 )) && total=0
   fi
   ui_busy_done
@@ -1110,7 +1118,8 @@ search_ui() {
     # Footer status only - no busy overlay (avoids panel flash)
     ui_chrome_footer "$(ui_fit $((UI_COLS-8)) "Expanding...")"
     for t in "${SEARCH_ALL_TOPS[@]}"; do
-      n="$(search_folder_count "${t}")"
+      n="${SEARCH_HASH_COUNT[${t}]:-0}"
+      [[ "${n}" =~ ^[0-9]+$ ]] || n=0
       # Skip huge groups here — open them with Enter (paged browser)
       if (( n > SEARCH_EXPAND_INLINE_MAX )); then
         SEARCH_EXPANDED["${t}"]=0

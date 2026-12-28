@@ -6,9 +6,9 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 # Parse last aria2 summary line from log ? sets DL_* globals
 # Example: [#2f4a9b 1.2MiB/4.5MiB(26%) CN:3 SD:2 DL:150KiB ETA:22s]
-# Console readout uses \r in-place updates ? split those into lines first.
+# One tail+awk pair per poll (was tail|tr|grep|tail + 2-3 awk forks).
 _dl_parse_aria_log() {
-  local logf="$1" line unit mul
+  local logf="$1" out
   DL_GOT="${2:-0}"
   DL_TOTAL="${3:-0}"
   DL_SPEED=0
@@ -17,48 +17,68 @@ _dl_parse_aria_log() {
   DL_ETA=0
   DL_STATUS="connecting"
   [[ -f "${logf}" ]] || return 0
-  # Last ~8KiB, CR?LF, last progress / summary line
-  line="$(
+  out="$(
     tail -c 8192 "${logf}" 2>/dev/null \
-      | tr '\r' '\n' \
-      | grep -E '\[#[0-9a-fA-F]+| DL:|CN:|SD:|SEED:' \
-      | tail -n1 || true
+      | LC_ALL=C awk -v defgot="${DL_GOT}" -v deftotal="${DL_TOTAL}" '
+        function mul(u) {
+          if (u == "KiB" || u == "KB") return 1024
+          if (u == "MiB" || u == "MB") return 1048576
+          if (u == "GiB" || u == "GB") return 1073741824
+          if (u == "TiB" || u == "TB") return 1099511627776
+          return 1
+        }
+        function bytes(tok,   num, unit) {
+          if (!match(tok, /^[0-9.]+/)) return -1
+          num = substr(tok, 1, RLENGTH) + 0
+          unit = substr(tok, RLENGTH + 1)
+          if (unit !~ /^[KMGT]?i?B$/) return -1
+          return int(num * mul(unit) + 0.5)
+        }
+        BEGIN { last = "" }
+        {
+          n = split($0, a, "\r")
+          for (i = 1; i <= n; i++) {
+            s = a[i]
+            if (s ~ /\[#[0-9a-fA-F]+| DL:|CN:|SD:|SEED:/) last = s
+          }
+        }
+        END {
+          if (last == "") exit 1
+          got = defgot; total = deftotal
+          speed = 0; seeds = 0; peers = 0; eta = 0
+          gsub(/[\[\]]/, " ", last)
+          nt = split(last, t, /[ \t]+/)
+          for (i = 1; i <= nt; i++) {
+            tok = t[i]
+            if (tok == "") continue
+            if (tok ~ /^DL:/) {
+              v = bytes(substr(tok, 4))
+              if (v >= 0) speed = v
+            } else if (tok ~ /^SD:/) {
+              seeds = substr(tok, 4) + 0
+            } else if (tok ~ /^SEED:/) {
+              seeds = substr(tok, 6) + 0
+            } else if (tok ~ /^CN:/) {
+              peers = substr(tok, 4) + 0
+            } else if (tok ~ /^ETA:/) {
+              e = substr(tok, 5); h = 0; m = 0; s = 0
+              if (match(e, /[0-9]+h/)) h = substr(e, RSTART, RLENGTH - 1) + 0
+              if (match(e, /[0-9]+m/)) m = substr(e, RSTART, RLENGTH - 1) + 0
+              if (match(e, /[0-9]+s/)) s = substr(e, RSTART, RLENGTH - 1) + 0
+              eta = h * 3600 + m * 60 + s
+            } else if (tok ~ /^[0-9.]+[KMGT]?i?B\/[0-9.]+[KMGT]?i?B/) {
+              sub(/\(.*/, "", tok)
+              np = split(tok, p, "/")
+              g = bytes(p[1]); if (g >= 0) got = g
+              if (np >= 2) { tt = bytes(p[2]); if (tt >= 0) total = tt }
+            }
+          }
+          printf "%d\t%d\t%d\t%d\t%d\t%d\n", got, total, speed, seeds, peers, eta
+        }
+      ' 2>/dev/null || true
   )"
-  [[ -n "${line}" ]] || return 0
-
-  # SIZE/TOTAL
-  if [[ "${line}" =~ ([0-9.]+)([KMGT]?i?B)/([0-9.]+)([KMGT]?i?B) ]]; then
-    unit="${BASH_REMATCH[2]}"
-    case "${unit}" in
-      KiB|KB) mul=1024 ;; MiB|MB) mul=1048576 ;; GiB|GB) mul=1073741824 ;; *) mul=1 ;;
-    esac
-    DL_GOT="$(awk -v n="${BASH_REMATCH[1]}" -v m="${mul}" 'BEGIN{printf "%d", n*m+0.5}')"
-    unit="${BASH_REMATCH[4]}"
-    case "${unit}" in
-      KiB|KB) mul=1024 ;; MiB|MB) mul=1048576 ;; GiB|GB) mul=1073741824 ;; *) mul=1 ;;
-    esac
-    DL_TOTAL="$(awk -v n="${BASH_REMATCH[3]}" -v m="${mul}" 'BEGIN{printf "%d", n*m+0.5}')"
-  fi
-  # Speed
-  if [[ "${line}" =~ DL:([0-9.]+)([KMGT]?i?B) ]]; then
-    unit="${BASH_REMATCH[2]}"
-    case "${unit}" in
-      KiB|KB) mul=1024 ;; MiB|MB) mul=1048576 ;; GiB|GB) mul=1073741824 ;; *) mul=1 ;;
-    esac
-    DL_SPEED="$(awk -v n="${BASH_REMATCH[1]}" -v m="${mul}" 'BEGIN{printf "%d", n*m+0.5}')"
-  fi
-  # Seeds / connections (peers?CN). Some builds use SEED: instead of SD:
-  if [[ "${line}" =~ SD:([0-9]+) ]]; then DL_SEEDS="${BASH_REMATCH[1]}"
-  elif [[ "${line}" =~ SEED:([0-9]+) ]]; then DL_SEEDS="${BASH_REMATCH[1]}"; fi
-  if [[ "${line}" =~ CN:([0-9]+) ]]; then DL_PEERS="${BASH_REMATCH[1]}"; fi
-  # ETA: 1h2m3s | 2m3s | 45s | 0s
-  if [[ "${line}" =~ ETA:([^]\ ]+) ]]; then
-    local eta_s="${BASH_REMATCH[1]}" h=0 m=0 s=0
-    [[ "${eta_s}" =~ ([0-9]+)h ]] && h="${BASH_REMATCH[1]}"
-    [[ "${eta_s}" =~ ([0-9]+)m ]] && m="${BASH_REMATCH[1]}"
-    [[ "${eta_s}" =~ ([0-9]+)s ]] && s="${BASH_REMATCH[1]}"
-    DL_ETA=$((h * 3600 + m * 60 + s))
-  fi
+  [[ -n "${out}" ]] || return 0
+  IFS=$'\t' read -r DL_GOT DL_TOTAL DL_SPEED DL_SEEDS DL_PEERS DL_ETA <<< "${out}"
   if (( DL_SPEED > 0 || DL_GOT > 0 )); then
     DL_STATUS="downloading"
   elif (( DL_SEEDS > 0 || DL_PEERS > 0 )); then
@@ -75,7 +95,8 @@ _dl_parse_aria_log() {
 _dl_file_size() {
   local f="$1" n
   [[ -f "${f}" ]] || { printf '0'; return 0; }
-  n="$(wc -c < "${f}" 2>/dev/null | tr -d '[:space:]')"
+  n="$(wc -c < "${f}" 2>/dev/null || true)"
+  n="${n//[[:space:]]/}"
   [[ "${n}" =~ ^[0-9]+$ ]] || n=0
   printf '%s' "${n}"
 }

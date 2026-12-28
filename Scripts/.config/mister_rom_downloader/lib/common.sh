@@ -64,16 +64,25 @@ ensure_dirs() {
 }
 
 read_magnet_uri() {
-  local f="$1"
-  awk '
-    /^[[:space:]]*#/ { next }
-    /^[[:space:]]*$/ { next }
-    { print; exit }
-  ' "${f}"
+  local f="$1" line
+  [[ -f "${f}" ]] || return 0
+  # Pure bash: called once per source during sync (hundreds of files).
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ "${line}" =~ ^[[:space:]]*# ]] && continue
+    [[ "${line}" =~ ^[[:space:]]*$ ]] && continue
+    printf '%s\n' "${line}"
+    return 0
+  done < "${f}"
+  return 0
 }
 
 magnet_basename() {
-  basename "$1" | sed -E 's/\.(magnet|txt|MAGNET|TXT)$//'
+  local b="${1##*/}"
+  b="${b%.magnet}"
+  b="${b%.txt}"
+  b="${b%.MAGNET}"
+  b="${b%.TXT}"
+  printf '%s' "${b}"
 }
 
 magnet_hash() {
@@ -144,9 +153,12 @@ pause() {
 # Normalize a path that must stay relative to a base directory.
 # Prints cleaned relative path (no leading ./, no empty components).
 # Returns 1 for absolute paths, backslashes, "..", control chars, empty paths.
-safe_relpath() {
+# _safe_relpath_set is the no-subshell variant (result in SAFE_RELPATH_RESULT).
+SAFE_RELPATH_RESULT=""
+_safe_relpath_set() {
   local p="${1-}" part out="" IFS='/'
   local -a parts=()
+  SAFE_RELPATH_RESULT=""
   [[ -n "${p}" ]] || return 1
   p="${p//$'\r'/}"
   # Reject backslashes, NUL/newline/tab (break TSV/queue) and absolute paths.
@@ -162,16 +174,39 @@ safe_relpath() {
     out="${out:+${out}/}${part}"
   done
   [[ -n "${out}" ]] || return 1
-  printf '%s\n' "${out}"
+  SAFE_RELPATH_RESULT="${out}"
+  return 0
+}
+
+safe_relpath() {
+  _safe_relpath_set "${1-}" || return 1
+  printf '%s\n' "${SAFE_RELPATH_RESULT}"
 }
 
 # Keep append-only logs bounded: rotate to <file>.1 when larger than max_bytes.
 rotate_log_if_big() {
   local f="${1-}" max="${2:-1048576}" sz
   [[ -n "${f}" && -f "${f}" ]] || return 0
-  sz="$(wc -c < "${f}" 2>/dev/null | tr -d '[:space:]')"
+  sz="$(wc -c < "${f}" 2>/dev/null || true)"
+  sz="${sz//[[:space:]]/}"
   [[ "${sz}" =~ ^[0-9]+$ ]] && (( sz > max )) || return 0
   mv -f "${f}" "${f}.1" 2>/dev/null || true
+}
+
+# File size + mtime stamp without forcing an extra awk on BusyBox.
+# GNU/busybox stat -c works on most hosts; ls -ln parsed in bash is fallback.
+file_stamp_of() {
+  local f="$1" out
+  out="$(stat -c '%s %Y' -- "${f}" 2>/dev/null || true)"
+  if [[ -z "${out}" ]]; then
+    out="$(ls -ln -- "${f}" 2>/dev/null || true)"
+    if [[ -n "${out}" ]]; then
+      local sz m d t
+      read -r _ _ _ _ sz m d t _ <<< "${out}"
+      out="${sz} ${m} ${d} ${t}"
+    fi
+  fi
+  printf '%s' "${out}"
 }
 
 # Streaming CRC-32 (zlib polynomial) in 1 MiB chunks; prints 8 lowercase hex
@@ -197,14 +232,25 @@ PY
 }
 
 # Basename that is always a single safe filename component.
-safe_basename() {
-  local b
-  b="$(basename -- "${1-}" 2>/dev/null || true)"
+SAFE_BASENAME_RESULT=""
+_safe_basename_set() {
+  local b="${1-}"
+  # Pure bash basename (no fork): resolve, download and verify call this a lot.
   b="${b//$'\r'/}"
+  while [[ "${b}" == */ && "${b}" != "/" ]]; do
+    b="${b%/}"
+  done
+  b="${b##*/}"
   case "${b}" in
     ''|.|..) b="file.bin" ;;
   esac
-  printf '%s\n' "${b//\//_}"
+  SAFE_BASENAME_RESULT="${b//\//_}"
+  return 0
+}
+
+safe_basename() {
+  _safe_basename_set "${1-}"
+  printf '%s\n' "${SAFE_BASENAME_RESULT}"
 }
 
 # Resolve a relative path under a base directory; fails on traversal.
@@ -218,8 +264,10 @@ safe_under_root() {
 files_identical() {
   local a="$1" b="$2" sa sb
   [[ -f "${a}" && -f "${b}" ]] || return 1
-  sa="$(wc -c < "${a}" 2>/dev/null | tr -d '[:space:]')"
-  sb="$(wc -c < "${b}" 2>/dev/null | tr -d '[:space:]')"
+  sa="$(wc -c < "${a}" 2>/dev/null || true)"
+  sb="$(wc -c < "${b}" 2>/dev/null || true)"
+  sa="${sa//[[:space:]]/}"
+  sb="${sb//[[:space:]]/}"
   [[ -n "${sa}" && "${sa}" == "${sb}" ]] || return 1
   cmp -s "${a}" "${b}" 2>/dev/null
 }

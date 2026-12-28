@@ -156,10 +156,12 @@ torrent_infohash_matches() {
 
 # True if .torrent has usable info (not an aria2 incomplete "dynamic metainfo" stub).
 torrent_meta_usable() {
-  local f="$1"
+  local f="$1" _head="" LC_ALL=C
   [[ -s "${f}" ]] || return 1
   # go.torrent / incomplete magnet stubs ? aria2 errorCode=25 Bencode decoding failed
-  if head -c 200 "${f}" 2>/dev/null | grep -q 'dynamic metainfo'; then
+  # (first 200 bytes read with bash builtin: saves head+grep pipeline per file)
+  IFS= read -r -N 200 _head < "${f}" 2>/dev/null || true
+  if [[ "${_head}" == *'dynamic metainfo'* ]]; then
     return 1
   fi
   # Real torrents have info dict + pieces; stubs often only have comment/created by.
@@ -366,9 +368,10 @@ fetch_one() {
   return 1
 }
 
-# Resolve meta key (infohash / torrent basename) for a source file.
-source_meta_key() {
-  local f="$1" typ="${2:-}" uri hash base
+# Resolve meta key into SOURCE_META_KEY without a subshell per source.
+SOURCE_META_KEY=""
+_source_meta_key_into() {
+  local f="$1" typ="${2:-}" uri="" hash="" base line
   if [[ -z "${typ}" ]]; then
     case "${f}" in
       *.torrent|*.TORRENT) typ="file" ;;
@@ -379,30 +382,72 @@ source_meta_key() {
     base="${f##*/}"
     base="${base%.torrent}"
     base="${base%.TORRENT}"
-    printf '%s' "${base}"
+    SOURCE_META_KEY="${base}"
     return 0
   fi
-  uri="$(read_magnet_uri "${f}" 2>/dev/null || true)"
-  hash="$(magnet_hash "${uri}" 2>/dev/null || true)"
-  if [[ -z "${hash}" ]]; then
-    hash="$(magnet_basename "${f}")"
+  if [[ -f "${f}" ]]; then
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      [[ "${line}" =~ ^[[:space:]]*# ]] && continue
+      [[ "${line}" =~ ^[[:space:]]*$ ]] && continue
+      uri="${line}"
+      break
+    done < "${f}"
   fi
-  printf '%s' "${hash,,}"
+  if [[ "${uri}" =~ xt=urn:btih:([A-Za-z0-9]+) ]]; then
+    hash="${BASH_REMATCH[1]}"
+    if [[ "${#hash}" -eq 40 && "${hash}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      SOURCE_META_KEY="${hash,,}"
+      return 0
+    elif [[ "${#hash}" -eq 32 ]]; then
+      SOURCE_META_KEY="$(base32_to_hex "${hash}" 2>/dev/null || true)"
+      [[ -n "${SOURCE_META_KEY}" ]] && return 0
+    fi
+  fi
+  base="${f##*/}"
+  base="${base%.magnet}"
+  base="${base%.txt}"
+  base="${base%.MAGNET}"
+  base="${base%.TXT}"
+  SOURCE_META_KEY="${base,,}"
+  return 0
+}
+
+source_meta_key() {
+  _source_meta_key_into "$1" "${2:-}"
+  printf '%s' "${SOURCE_META_KEY}"
 }
 
 # Drop .torrent + catalog shards that are no longer enabled.
+# Also fills _PRUNE_MAGS / _PRUNE_TORS so sync_enabled_metadata can reuse the
+# same source list (no second glob+sort+parse pass).
+_PRUNE_MAGS=()
+_PRUNE_TORS=()
 prune_disabled_meta() {
   local -A want=()
-  local f key base tsv show
-  local -a mags=() tors=()
-  while IFS= read -r f; do [[ -n "${f}" ]] && mags+=("${f}"); done < <(enabled_magnet_files || true)
-  while IFS= read -r f; do [[ -n "${f}" ]] && tors+=("${f}"); done < <(enabled_torrent_files || true)
-  for f in "${mags[@]}"; do
-    key="$(source_meta_key "${f}" torrent)"
+  local f key base tsv show i
+  _PRUNE_MAGS=()
+  _PRUNE_TORS=()
+  if declare -F load_source_list >/dev/null 2>&1; then
+    load_source_list
+    for ((i=0; i<${#SRC_PATHS[@]}; i++)); do
+      [[ "${SRC_FLAGS[i]}" == "1" ]] || continue
+      case "${SRC_TYPES[i]}" in
+        torrent) _PRUNE_MAGS+=("${SRC_PATHS[i]}") ;;
+        file) _PRUNE_TORS+=("${SRC_PATHS[i]}") ;;
+      esac
+    done
+  else
+    while IFS= read -r f; do [[ -n "${f}" ]] && _PRUNE_MAGS+=("${f}"); done < <(enabled_magnet_files || true)
+    while IFS= read -r f; do [[ -n "${f}" ]] && _PRUNE_TORS+=("${f}"); done < <(enabled_torrent_files || true)
+  fi
+  for f in "${_PRUNE_MAGS[@]}"; do
+    _source_meta_key_into "${f}" torrent
+    key="${SOURCE_META_KEY}"
     [[ -n "${key}" ]] && want["${key}"]=1
   done
-  for f in "${tors[@]}"; do
-    key="$(source_meta_key "${f}" file)"
+  for f in "${_PRUNE_TORS[@]}"; do
+    _source_meta_key_into "${f}" file
+    key="${SOURCE_META_KEY}"
     [[ -n "${key}" ]] && want["${key}"]=1
   done
 
@@ -441,10 +486,8 @@ sync_enabled_metadata() {
 
   prune_disabled_meta
 
-  local -a mags=() tors=() need_catalog=()
+  local -a mags=("${_PRUNE_MAGS[@]}") tors=("${_PRUNE_TORS[@]}") need_catalog=()
   local f total cur label use_ui=0 failed=0 key dest rc name cat_failed=0
-  while IFS= read -r f; do [[ -n "${f}" ]] && mags+=("${f}"); done < <(enabled_magnet_files || true)
-  while IFS= read -r f; do [[ -n "${f}" ]] && tors+=("${f}"); done < <(enabled_torrent_files || true)
 
   total=$(( ${#mags[@]} + ${#tors[@]} ))
   if (( total == 0 )); then
@@ -470,7 +513,8 @@ sync_enabled_metadata() {
     fi
     cur=$((cur + 1))
     name="${f##*/}"
-    key="$(source_meta_key "${f}" torrent)"
+    _source_meta_key_into "${f}" torrent
+    key="${SOURCE_META_KEY}"
     dest="${META_DIR}/${key}.torrent"
     if torrent_meta_usable "${dest}" && torrent_infohash_matches "${dest}" "${key}"; then
       log "skip unchanged: ${name}"
@@ -515,7 +559,8 @@ sync_enabled_metadata() {
     fi
     cur=$((cur + 1))
     name="${f##*/}"
-    key="$(source_meta_key "${f}" file)"
+    _source_meta_key_into "${f}" file
+    key="${SOURCE_META_KEY}"
     dest="${META_DIR}/${key}.torrent"
     if [[ -f "${dest}" ]] && cmp -s "${f}" "${dest}" 2>/dev/null; then
       log "skip unchanged: ${name}"
