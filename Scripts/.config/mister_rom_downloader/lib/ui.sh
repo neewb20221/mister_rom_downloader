@@ -108,54 +108,61 @@ ui_hints_ack() {
   UI_HINT_MODE="${UI_INPUT_MODE}"
 }
 
-ui_hint_nav() {
+# No-fork hint builders: store text in caller variable (avoids $(...) per paint).
+ui_hint_nav_var() {
   if [[ "${UI_INPUT_MODE}" == "pad" ]]; then
-    printf '%s' "D-Pad Move  A=Select  B=Back  Hold B 10s=Quit"
+    printf -v "$1" '%s' "D-Pad Move  A=Select  B=Back  Hold B 10s=Quit"
   else
-    printf '%s' "Up/Down Move  Enter=OK  Esc=Back  Hold Esc 10s=Quit"
+    printf -v "$1" '%s' "Up/Down Move  Enter=OK  Esc=Back  Hold Esc 10s=Quit"
   fi
 }
+ui_hint_nav() { local _v; ui_hint_nav_var _v; printf '%s' "${_v}"; }
 
-ui_hint_list_extra() {
+ui_hint_list_extra_var() {
   if [[ "${UI_INPUT_MODE}" == "pad" ]]; then
-    printf '%s' "  X=Filter"
+    printf -v "$1" '%s' "  X=Filter"
   else
-    printf '%s' "  F=Filter  /=Filter"
+    printf -v "$1" '%s' "  F=Filter  /=Filter"
   fi
 }
+ui_hint_list_extra() { local _v; ui_hint_list_extra_var _v; printf '%s' "${_v}"; }
 
-ui_hint_edit_btns() {
+ui_hint_edit_btns_var() {
   if [[ "${UI_INPUT_MODE}" == "pad" ]]; then
-    printf '%s' "D-Pad  L/R=Buttons  A=OK  B=Back"
+    printf -v "$1" '%s' "D-Pad  L/R=Buttons  A=OK  B=Back"
   else
-    printf '%s' "Left/Right=Buttons  Enter=OK  Esc=Back"
+    printf -v "$1" '%s' "Left/Right=Buttons  Enter=OK  Esc=Back"
   fi
 }
+ui_hint_edit_btns() { local _v; ui_hint_edit_btns_var _v; printf '%s' "${_v}"; }
 
-ui_hint_browse() {
+ui_hint_browse_var() {
   if [[ "${UI_INPUT_MODE}" == "pad" ]]; then
-    printf '%s' "D-Pad Move  Left/Right=Page  A=Download  B=Back"
+    printf -v "$1" '%s' "D-Pad Move  Left/Right=Page  A=Download  B=Back"
   else
-    printf '%s' "Up/Down Move  Left/Right=Page  Enter=Download  Esc=Back"
+    printf -v "$1" '%s' "Up/Down Move  Left/Right=Page  Enter=Download  Esc=Back"
   fi
 }
+ui_hint_browse() { local _v; ui_hint_browse_var _v; printf '%s' "${_v}"; }
 
-ui_hint_osk() {
-  local mode="${1:-edit}"
+ui_hint_osk_var() {
+  local mode="${2:-edit}" out
   if [[ "${mode}" == "filter" ]]; then
     if [[ "${UI_INPUT_MODE}" == "pad" ]]; then
-      printf '%s' " Type text  Down=Keyboard  A=Apply  B=Cancel"
+      out=" Type text  Down=Keyboard  A=Apply  B=Cancel"
     else
-      printf '%s' " Enter=Search  Down=Keyboard  OK=Apply  DISCARD=Clear  Esc=Cancel"
+      out=" Enter=Search  Down=Keyboard  OK=Apply  DISCARD=Clear  Esc=Cancel"
     fi
   else
     if [[ "${UI_INPUT_MODE}" == "pad" ]]; then
-      printf '%s' " Type text  Down=Keyboard  A=OK  B=Cancel"
+      out=" Type text  Down=Keyboard  A=OK  B=Cancel"
     else
-      printf '%s' " Enter=OK  Down=Keyboard  Esc=Cancel"
+      out=" Enter=OK  Down=Keyboard  Esc=Cancel"
     fi
   fi
+  printf -v "$1" '%s' "${out}"
 }
+ui_hint_osk() { local _v; ui_hint_osk_var _v "${1:-edit}"; printf '%s' "${_v}"; }
 
 ui_buf_reset() { UI_BUF=""; }
 ui_buf_flush() { printf '%s' "${UI_BUF}"; UI_BUF=""; }
@@ -314,18 +321,20 @@ ui_fit() {
 }
 
 # Prefer keeping the end of a path (filename) when truncating
-ui_fit_path() {
-  local max="$1" s="${2:-}"
-  (( max < 1 )) && return 0
+ui_fit_path_var() {
+  local _dst="$1" max="$2" s="${3:-}"
+  if (( max < 1 )); then printf -v "${_dst}" ''; return 0; fi
   if (( ${#s} <= max )); then
-    printf '%s' "${s}"
-    return 0
+    printf -v "${_dst}" '%s' "${s}"
+  elif (( max <= 3 )); then
+    printf -v "${_dst}" '%s' "${s:$(( ${#s} - max ))}"
+  else
+    printf -v "${_dst}" '...%s' "${s:$(( ${#s} - (max - 3) ))}"
   fi
-  if (( max <= 3 )); then
-    printf '%s' "${s:$(( ${#s} - max ))}"
-    return 0
-  fi
-  printf '...%s' "${s:$(( ${#s} - (max - 3) ))}"
+}
+ui_fit_path() {
+  local _v; ui_fit_path_var _v "$1" "${2:-}"
+  printf '%s' "${_v}"
 }
 
 # Near full-width panel geometry for path/list screens.
@@ -364,22 +373,22 @@ UI_NEED_DESKTOP=0
 # 1 after first desktop paint this session ? menus can soft-enter
 UI_DESKTOP_READY=0
 
-# Non-blocking key poll (~1ms). Echoes key token or "" if none.
-ui_try_key() {
+# Non-blocking key poll (~1ms). Sets UI_POLL_KEY; returns 0 if a token arrived.
+# No subshell: ui_coalesce_nav calls this directly to avoid a fork per arrow key.
+UI_POLL_KEY=""
+ui_poll_key() {
   local k="" rest=""
+  UI_POLL_KEY=""
   if [[ -n "${UI_KEY_PUSHBACK}" ]]; then
-    k="${UI_KEY_PUSHBACK}"
+    UI_POLL_KEY="${UI_KEY_PUSHBACK}"
     UI_KEY_PUSHBACK=""
-    printf '%s\n' "${k}"
     return 0
   fi
   if ! IFS= read -rsn1 -t 0.001 k; then
-    printf '\n'
     return 1
   fi
   if [[ "${k}" == $'\x13' || "${k}" == $'\x11' ]]; then
     ui_tty_raw
-    printf '\n'
     return 1
   fi
   if [[ "${k}" == $'\x1b' ]]; then
@@ -388,29 +397,39 @@ ui_try_key() {
     if [[ "${rest}" == "[" ]]; then
       IFS= read -rsn1 -t 0.04 rest || true
       case "${rest}" in
-        A) printf 'UP\n'; return 0 ;;
-        B) printf 'DOWN\n'; return 0 ;;
-        C) printf 'RIGHT\n'; return 0 ;;
-        D) printf 'LEFT\n'; return 0 ;;
+        A) UI_POLL_KEY="UP"; return 0 ;;
+        B) UI_POLL_KEY="DOWN"; return 0 ;;
+        C) UI_POLL_KEY="RIGHT"; return 0 ;;
+        D) UI_POLL_KEY="LEFT"; return 0 ;;
         3)
           IFS= read -rsn1 -t 0.04 rest || true
-          printf 'DEL\n'; return 0
+          UI_POLL_KEY="DEL"; return 0
           ;;
       esac
     fi
-    printf 'ESC\n'
+    UI_POLL_KEY="ESC"
     return 0
   fi
   if [[ "${k}" == $'\x7f' || "${k}" == $'\b' ]]; then
-    printf 'BACKSPACE\n'
+    UI_POLL_KEY="BACKSPACE"
     return 0
   fi
   if [[ "${k}" == "" || "${k}" == $'\n' || "${k}" == $'\r' ]]; then
-    printf 'ENTER\n'
+    UI_POLL_KEY="ENTER"
     return 0
   fi
-  printf '%s\n' "${k}"
+  UI_POLL_KEY="${k}"
   return 0
+}
+
+# Echo form kept for external callers / tests.
+ui_try_key() {
+  if ui_poll_key; then
+    printf '%s\n' "${UI_POLL_KEY}"
+    return 0
+  fi
+  printf '\n'
+  return 1
 }
 
 # After receiving UP/DOWN/LEFT/RIGHT: swallow identical queued repeats (held key).
@@ -419,7 +438,8 @@ ui_coalesce_nav() {
   local dir="$1" n=1 k
   UI_COALESCE_N=1
   while (( n < 48 )); do
-    k="$(ui_try_key)" || break
+    if ! ui_poll_key; then break; fi
+    k="${UI_POLL_KEY}"
     [[ -z "${k}" ]] && break
     if [[ "${k}" == "${dir}" ]]; then
       n=$((n + 1))
@@ -868,43 +888,48 @@ ui_list_snap_page() {
 }
 
 # Map typed char to US-QWERTY Latin so English hotkeys work on RU/UA layouts.
-ui_latin_key() {
-  local k="$1"
+ui_latin_key_var() {
+  local k="$2" out
   case "${k}" in
-    [A-Za-z0-9]) printf '%s' "${k,,}"; return 0 ;;
+    [A-Za-z0-9]) printf -v "$1" '%s' "${k,,}"; return 0 ;;
     # Russian JCUKEN (Windows) -> QWERTY
-    й|Й) printf q ;;
-    ц|Ц) printf w ;;
-    у|У) printf e ;;
-    к|К) printf r ;;
-    е|Е) printf t ;;
-    н|Н) printf y ;;
-    г|Г) printf u ;;
-    ш|Ш) printf i ;;
-    щ|Щ) printf o ;;
-    з|З) printf p ;;
-    ф|Ф) printf a ;;
-    ы|Ы) printf s ;;
-    в|В) printf d ;;
-    а|А) printf f ;;
-    п|П) printf g ;;
-    р|Р) printf h ;;
-    о|О) printf j ;;
-    л|Л) printf k ;;
-    д|Д) printf l ;;
-    я|Я) printf z ;;
-    ч|Ч) printf x ;;
-    с|С) printf c ;;
-    м|М) printf v ;;
-    и|И) printf b ;;
-    т|Т) printf n ;;
-    ь|Ь) printf m ;;
+    й|Й) out=q ;;
+    ц|Ц) out=w ;;
+    у|У) out=e ;;
+    к|К) out=r ;;
+    е|Е) out=t ;;
+    н|Н) out=y ;;
+    г|Г) out=u ;;
+    ш|Ш) out=i ;;
+    щ|Щ) out=o ;;
+    з|З) out=p ;;
+    ф|Ф) out=a ;;
+    ы|Ы) out=s ;;
+    в|В) out=d ;;
+    а|А) out=f ;;
+    п|П) out=g ;;
+    р|Р) out=h ;;
+    о|О) out=j ;;
+    л|Л) out=k ;;
+    д|Д) out=l ;;
+    я|Я) out=z ;;
+    ч|Ч) out=x ;;
+    с|С) out=c ;;
+    м|М) out=v ;;
+    и|И) out=b ;;
+    т|Т) out=n ;;
+    ь|Ь) out=m ;;
     # Ukrainian extras on similar positions
-    і|І) printf s ;;
-    ї|Ї) printf x ;;
-    є|Є) printf "'" ;;
-    *) printf '%s' "${k}" ;;
+    і|І) out=s ;;
+    ї|Ї) out=x ;;
+    є|Є) out="'" ;;
+    *) out="${k}" ;;
   esac
+  printf -v "$1" '%s' "${out}"
+}
+ui_latin_key() {
+  local _v; ui_latin_key_var _v "$1"
+  printf '%s' "${_v}"
 }
 
 # Pick hotkey letter from label: 1st free letter, else 2nd, 3rd... Sets HOTS/HOTIDX/HOTSL.
@@ -1120,7 +1145,7 @@ ui_read_key() {
   # English hotkeys regardless of keyboard layout (RU/UA -> QWERTY Latin)
   if [[ "${#k}" -eq 1 ]]; then
     local lat
-    lat="$(ui_latin_key "${k}")"
+    ui_latin_key_var lat "${k}"
     if [[ "${lat}" =~ ^[a-z0-9]$ ]]; then
       k="${lat}"
     fi
@@ -1334,7 +1359,9 @@ ui_setup_menu() {
       done
       ui_goto $((my + mh - 2)) $((mx + 3))
       local _hint_txt _hint_pad
-      ui_fit_var _hint_txt $((mw-6)) "$(ui_hint_nav)"
+      local _hint_src
+      ui_hint_nav_var _hint_src
+      ui_fit_var _hint_txt $((mw-6)) "${_hint_src}"
       printf -v _hint_pad '%-*s' $((mw-6)) "${_hint_txt}"
       UI_BUF+="${UI_MUTED}${_hint_pad}${UI_RST}"
       UI_BUF_HOLD=0
@@ -1359,8 +1386,9 @@ ui_setup_menu() {
 
     if ui_hints_need_refresh; then
       # Hint line only ? no chrome/desktop
-      local _hint_txt _hint_pad
-      ui_fit_var _hint_txt $((mw-6)) "$(ui_hint_nav)"
+      local _hint_txt _hint_pad _hint_src
+      ui_hint_nav_var _hint_src
+      ui_fit_var _hint_txt $((mw-6)) "${_hint_src}"
       printf -v _hint_pad '%-*s' $((mw-6)) "${_hint_txt}"
       printf '\e[%d;%dH%s%s%s' $((my+mh-2)) $((mx+3)) \
         "${UI_MUTED}" "${_hint_pad}" "${UI_RST}"
@@ -1404,7 +1432,7 @@ ui_setup_menu() {
         # Assigned hot letter (layout already normalized in ui_read_key)
         if [[ "${#key}" -eq 1 ]]; then
           local ch num
-          ch="$(ui_latin_key "${key}")"
+          ui_latin_key_var ch "${key}"
           for ((i=0; i<n; i++)); do
             if [[ "${ch}" == "${HOTSL[i]}" ]]; then
               UI_MENU_RESULT="${i}"
@@ -1462,10 +1490,13 @@ ui_yesno() {
       need_full=0
     fi
     if (( prev != sel )); then
+      local ys0=0 ys1=0
+      (( sel == 0 )) && ys0=1
+      (( sel == 1 )) && ys1=1
       ui_buf_reset
       UI_BUF_HOLD=1
-      ui_draw_item_row $((mx+4)) $((mx+4)) $((my+mh-4)) 12 0 "Y" "Yes" "" "$([[ $sel -eq 0 ]] && echo 1 || echo 0)"
-      ui_draw_item_row $((mx+20)) $((mx+20)) $((my+mh-4)) 12 0 "N" "No" "" "$([[ $sel -eq 1 ]] && echo 1 || echo 0)"
+      ui_draw_item_row $((mx+4)) $((mx+4)) $((my+mh-4)) 12 0 "Y" "Yes" "" "${ys0}"
+      ui_draw_item_row $((mx+20)) $((mx+20)) $((my+mh-4)) 12 0 "N" "No" "" "${ys1}"
       UI_BUF_HOLD=0
       ui_buf_flush
       prev="${sel}"
@@ -1524,10 +1555,13 @@ ui_okcancel() {
       need_full=0
     fi
     if (( prev != sel )); then
+      local os0=0 os1=0
+      (( sel == 0 )) && os0=1
+      (( sel == 1 )) && os1=1
       ui_buf_reset
       UI_BUF_HOLD=1
-      ui_draw_item_row $((mx+4)) $((mx+4)) $((my+mh-4)) 12 0 "O" "OK" "" "$([[ $sel -eq 0 ]] && echo 1 || echo 0)"
-      ui_draw_item_row $((mx+20)) $((mx+20)) $((my+mh-4)) 14 0 "C" "Cancel" "" "$([[ $sel -eq 1 ]] && echo 1 || echo 0)"
+      ui_draw_item_row $((mx+4)) $((mx+4)) $((my+mh-4)) 12 0 "O" "OK" "" "${os0}"
+      ui_draw_item_row $((mx+20)) $((mx+20)) $((my+mh-4)) 14 0 "C" "Cancel" "" "${os1}"
       UI_BUF_HOLD=0
       ui_buf_flush
       prev="${sel}"
@@ -1606,25 +1640,37 @@ ui_progress_done() {
   UI_PROGRESS_ACTIVE=0
 }
 
-# Human-readable byte size
-ui_fmt_bytes() {
-  local n="${1:-0}"
+# Human-readable byte size (pure bash; no awk fork per row/progress tick)
+ui_fmt_bytes_var() {
+  local _dst="$1" n="${2:-0}" t
   [[ "${n}" =~ ^[0-9]+$ ]] || n=0
   if (( n >= 1073741824 )); then
-    awk -v n="${n}" 'BEGIN{printf "%.2f GiB", n/1073741824}'
+    t=$(( (n * 100 + 536870912) / 1073741824 ))
+    printf -v "${_dst}" '%d.%02d GiB' $((t / 100)) $((t % 100))
   elif (( n >= 1048576 )); then
-    awk -v n="${n}" 'BEGIN{printf "%.2f MiB", n/1048576}'
+    t=$(( (n * 100 + 524288) / 1048576 ))
+    printf -v "${_dst}" '%d.%02d MiB' $((t / 100)) $((t % 100))
   elif (( n >= 1024 )); then
-    awk -v n="${n}" 'BEGIN{printf "%.1f KiB", n/1024}'
+    t=$(( (n * 10 + 512) / 1024 ))
+    printf -v "${_dst}" '%d.%d KiB' $((t / 10)) $((t % 10))
   else
-    printf '%d B' "${n}"
+    printf -v "${_dst}" '%d B' "${n}"
   fi
 }
+ui_fmt_bytes() {
+  local _v; ui_fmt_bytes_var _v "${1:-0}"
+  printf '%s' "${_v}"
+}
 
-ui_fmt_speed() {
-  local n="${1:-0}"
+ui_fmt_speed_var() {
+  local _dst="$1" n="${2:-0}" _bytes
   [[ "${n}" =~ ^[0-9]+$ ]] || n=0
-  printf '%s/s' "$(ui_fmt_bytes "${n}")"
+  ui_fmt_bytes_var _bytes "${n}"
+  printf -v "${_dst}" '%s/s' "${_bytes}"
+}
+ui_fmt_speed() {
+  local _v; ui_fmt_speed_var _v "${1:-0}"
+  printf '%s' "${_v}"
 }
 
 ui_fmt_eta() {
@@ -1686,12 +1732,18 @@ ui_dl_progress_paint() {
     "${UI_BORDER}" "${UI_PROGRESS_W}" "${UI_PROGRESS_W}" "${bar}" "${UI_RST}" \
     "${UI_VALUE}" "${pct}" "${UI_RST}"
 
-  line="Got $(ui_fmt_bytes "${cur}")  /  $(ui_fmt_bytes "${total}")   Left $(ui_fmt_bytes "${left}")"
+  local _fb_cur _fb_tot _fb_left _fb_spd _fb_eta _fb_fit
+  ui_fmt_bytes_var _fb_cur "${cur}"
+  ui_fmt_bytes_var _fb_tot "${total}"
+  ui_fmt_bytes_var _fb_left "${left}"
+  line="Got ${_fb_cur}  /  ${_fb_tot}   Left ${_fb_left}"
   printf '\e[%d;%dH%s%-*.*s%s' $((UI_PROGRESS_MY+6)) $((UI_PROGRESS_MX+3)) \
     "${UI_PANEL}" $((UI_PROGRESS_MW-6)) $((UI_PROGRESS_MW-6)) \
     "$(ui_fit $((UI_PROGRESS_MW-6)) "${line}")" "${UI_RST}"
 
-  line="Speed $(ui_fmt_speed "${speed}")   ETA $(ui_fmt_eta "${eta}")"
+  ui_fmt_speed_var _fb_spd "${speed}"
+  _fb_eta="$(ui_fmt_eta "${eta}")"
+  line="Speed ${_fb_spd}   ETA ${_fb_eta}"
   printf '\e[%d;%dH%s%-*.*s%s' $((UI_PROGRESS_MY+7)) $((UI_PROGRESS_MX+3)) \
     "${UI_PANEL}" $((UI_PROGRESS_MW-6)) $((UI_PROGRESS_MW-6)) \
     "$(ui_fit $((UI_PROGRESS_MW-6)) "${line}")" "${UI_RST}"
@@ -1758,12 +1810,15 @@ ui_busy_done() {
 
 ui_osk_clear_overlay() {
   ui_osk_geom
-  local r fill
-  fill="$(ui_fill_line "${UI_COLS}" "${UI_DESK_CH}")"
+  local r
+  ui_desk_line_ensure
+  ui_buf_reset
   for ((r=UI_OSK_OY - 1; r<UI_OSK_OY+UI_OSK_OH+1 && r<=UI_ROWS; r++)); do
     (( r < 1 )) && continue
-    printf '\e[%d;%dH%s%s%s' "${r}" 1 "${UI_DESK}" "${fill}" "${UI_RST}"
+    ui_goto "${r}" 1
+    UI_BUF+="${UI_DESK}${UI_DESK_LINE}${UI_RST}"
   done
+  ui_buf_flush
 }
 
 # ?? Shared on-screen keyboard (physical KB + gamepad) ?????????????????
@@ -1825,10 +1880,10 @@ ui_osk_geom() {
   (( UI_OSK_OY < 5 )) && UI_OSK_OY=5
 }
 
-# Paint one OSK cell (r=0..3 letter rows, r=4 action row)
-ui_osk_paint_cell() {
+# Append one OSK cell to UI_BUF (caller flushes; batched writes avoid flicker)
+_ui_osk_cell_buf() {
   local r="$1" c="$2" selected="$3"
-  local xx yy label cell_w idx
+  local xx yy label cell_w idx _OSK_CELL
   if (( r < 4 )); then
     cell_w=$(( (UI_OSK_OW - 6) / 10 )); (( cell_w < 3 )) && cell_w=3
     idx=$((r * 10 + c))
@@ -1843,12 +1898,23 @@ ui_osk_paint_cell() {
     (( yy >= UI_ROWS - 2 )) && return 0
   fi
   if (( selected )); then
-    label="[${UI_OSK_KEYS[idx]}]"
-    printf '\e[%d;%dH%s%-*.*s%s' "${yy}" "${xx}" "${UI_OSK_SEL}" "${cell_w}" "${cell_w}" "${label}" "${UI_RST}"
+    printf -v label '[%s]' "${UI_OSK_KEYS[idx]}"
+    ui_goto "${yy}" "${xx}"
+    printf -v _OSK_CELL '%-*.*s' "${cell_w}" "${cell_w}" "${label}"
+    UI_BUF+="${UI_OSK_SEL}${_OSK_CELL}${UI_RST}"
   else
-    label=" ${UI_OSK_KEYS[idx]}"
-    printf '\e[%d;%dH%s%-*.*s%s' "${yy}" "${xx}" "${UI_BTN}" "${cell_w}" "${cell_w}" "${label}" "${UI_RST}"
+    printf -v label ' %s' "${UI_OSK_KEYS[idx]}"
+    ui_goto "${yy}" "${xx}"
+    printf -v _OSK_CELL '%-*.*s' "${cell_w}" "${cell_w}" "${label}"
+    UI_BUF+="${UI_BTN}${_OSK_CELL}${UI_RST}"
   fi
+}
+
+# Paint one OSK cell standalone (e.g. one half of cursor move)
+ui_osk_paint_cell() {
+  ui_buf_reset
+  _ui_osk_cell_buf "$1" "$2" "$3"
+  ui_buf_flush
 }
 
 ui_osk_paint_text() {
@@ -1863,12 +1929,14 @@ ui_osk_paint_text() {
 
 # Move highlight without redrawing the whole keyboard (no blink)
 ui_osk_paint_cursor() {
+  ui_buf_reset
   if (( UI_OSK_PREV_KR >= 0 && UI_OSK_PREV_KC >= 0 )); then
     if [[ "${UI_OSK_PREV_KR}" -ne "${UI_OSK_KR}" || "${UI_OSK_PREV_KC}" -ne "${UI_OSK_KC}" ]]; then
-      ui_osk_paint_cell "${UI_OSK_PREV_KR}" "${UI_OSK_PREV_KC}" 0
+      _ui_osk_cell_buf "${UI_OSK_PREV_KR}" "${UI_OSK_PREV_KC}" 0
     fi
   fi
-  ui_osk_paint_cell "${UI_OSK_KR}" "${UI_OSK_KC}" 1
+  _ui_osk_cell_buf "${UI_OSK_KR}" "${UI_OSK_KC}" 1
+  ui_buf_flush
   UI_OSK_PREV_KR="${UI_OSK_KR}"
   UI_OSK_PREV_KC="${UI_OSK_KC}"
 }
@@ -1880,21 +1948,23 @@ ui_osk_paint() {
   ui_box "${UI_OSK_OX}" "${UI_OSK_OY}" "${UI_OSK_OW}" "${UI_OSK_OH}" "${title}"
   ui_osk_paint_text
   [[ "${UI_OSK_FOCUS}" == "keys" ]] && sel_on=1
+  ui_buf_reset
   for ((i=0; i<40; i++)); do
     r=$((i / 10)); c=$((i % 10))
     if (( sel_on && UI_OSK_KR == r && UI_OSK_KC == c )); then
-      ui_osk_paint_cell "${r}" "${c}" 1
+      _ui_osk_cell_buf "${r}" "${c}" 1
     else
-      ui_osk_paint_cell "${r}" "${c}" 0
+      _ui_osk_cell_buf "${r}" "${c}" 0
     fi
   done
   for ((i=0; i<5; i++)); do
     if (( sel_on && UI_OSK_KR == 4 && UI_OSK_KC == i )); then
-      ui_osk_paint_cell 4 "${i}" 1
+      _ui_osk_cell_buf 4 "${i}" 1
     else
-      ui_osk_paint_cell 4 "${i}" 0
+      _ui_osk_cell_buf 4 "${i}" 0
     fi
   done
+  ui_buf_flush
   if (( sel_on )); then
     UI_OSK_PREV_KR="${UI_OSK_KR}"
     UI_OSK_PREV_KC="${UI_OSK_KC}"
@@ -2052,10 +2122,12 @@ ui_input_box() {
   while true; do
     if ui_check_resize; then osk_dirty=1; fi
     if (( osk_dirty )); then
+      local _osk_hint _osk_bar_fit
       ui_osk_geom
+      ui_hint_osk_var _osk_hint edit
+      ui_fit_var _osk_bar_fit "${UI_OSK_OW}" " ${prompt}  |${_osk_hint}"
       printf '\e[%d;%dH%s%-*.*s%s' $((UI_OSK_OY - 1)) "${UI_OSK_OX}" \
-        "${UI_MUTED}" $((UI_OSK_OW)) $((UI_OSK_OW)) \
-        "$(ui_fit "${UI_OSK_OW}" " ${prompt}  |$(ui_hint_osk edit)")" "${UI_RST}"
+        "${UI_MUTED}" $((UI_OSK_OW)) $((UI_OSK_OW)) "${_osk_bar_fit}" "${UI_RST}"
       ui_osk_paint "${title}"
       osk_dirty=0
     fi
@@ -2096,10 +2168,12 @@ ui_filter_dialog() {
   while true; do
     if ui_check_resize; then osk_dirty=1; fi
     if (( osk_dirty )); then
+      local _osk_hint _osk_bar_fit
       ui_osk_geom
+      ui_hint_osk_var _osk_hint filter
+      ui_fit_var _osk_bar_fit "${UI_OSK_OW}" "${_osk_hint}"
       printf '\e[%d;%dH%s%-*.*s%s' $((UI_OSK_OY - 1)) "${UI_OSK_OX}" \
-        "${UI_MUTED}" $((UI_OSK_OW)) $((UI_OSK_OW)) \
-        "$(ui_fit "${UI_OSK_OW}" "$(ui_hint_osk filter)")" "${UI_RST}"
+        "${UI_MUTED}" $((UI_OSK_OW)) $((UI_OSK_OW)) "${_osk_bar_fit}" "${UI_RST}"
       ui_osk_paint "${title}"
       osk_dirty=0
     fi

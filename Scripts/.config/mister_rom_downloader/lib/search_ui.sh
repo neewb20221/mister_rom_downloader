@@ -550,7 +550,7 @@ search_folder_browser() {
   local h="$1"
   local label total src skip sel=0 scroll=0 key need_full=1 dirty=1
   local mx my mw mh list_top list_h text_w i row
-  local idx size path disp line start end
+  local idx size path disp line start end _brow
   local -a PAGE_IDX=() PAGE_SIZE=() PAGE_PATH=() PAGE_SHOW=() PAGE_DISP=()
   local prev_sel=-1 prev_scroll=-1
   local page_loaded_scroll=-1
@@ -605,7 +605,8 @@ search_folder_browser() {
         PAGE_SIZE+=("${size}")
         PAGE_PATH+=("${path}")
         PAGE_DISP+=("${disp}")
-        PAGE_SHOW+=("$(search_browse_row_text "${disp}" "${size}" "${text_w}")")
+        _search_browse_row_var _brow "${disp}" "${size}" "${text_w}"
+        PAGE_SHOW+=("${_brow}")
       done < <(awk -v s="${awk_start}" -v e="${awk_end}" 'NR>=s && NR<=e { print; } NR>e { exit }' "${src}")
     else
       while IFS=$'\t' read -r idx size path disp; do
@@ -616,14 +617,15 @@ search_folder_browser() {
         PAGE_SIZE+=("${size}")
         PAGE_PATH+=("${path}")
         PAGE_DISP+=("${disp}")
-        PAGE_SHOW+=("$(search_browse_row_text "${disp}" "${size}" "${text_w}")")
+        _search_browse_row_var _brow "${disp}" "${size}" "${text_w}"
+        PAGE_SHOW+=("${_brow}")
       done < <(awk -v s="${start}" -v e="${end}" 'NR>=s && NR<=e { print; } NR>e { exit }' "${src}")
     fi
     page_loaded_scroll="${scroll}"
   }
 
   _fb_footer() {
-    local page_n page_i prefix room tip
+    local page_n page_i prefix room tip _fit _pad
     page_n=$(( (total + list_h - 1) / list_h ))
     (( page_n < 1 )) && page_n=1
     page_i=$(( scroll / list_h + 1 ))
@@ -631,14 +633,18 @@ search_folder_browser() {
     prefix=" $((sel + 1))/${total}  p.${page_i}/${page_n}  "
     room=$(( mw - 5 - ${#prefix} ))
     (( room < 1 )) && room=1
-    tip="${prefix}$(ui_fit "${room}" "${label}")"
-    printf '\e[%d;%dH%s%-*.*s%s' $((my + mh - 2)) $((mx + 2)) \
-      "${UI_MUTED}" $((mw - 4)) $((mw - 4)) "${tip}" "${UI_RST}"
+    ui_fit_var _fit "${room}" "${label}"
+    tip="${prefix}${_fit}"
+    ui_goto $((my + mh - 2)) $((mx + 2))
+    printf -v _pad '%-*s' $((mw - 4)) "${tip}"
+    UI_BUF+="${UI_MUTED}${_pad}${UI_RST}"
   }
 
-  # Full page: direct printf (no ui_vp / no command-substitution per row)
+  # Full page: one batched tty write
   _fb_paint() {
     local i row show sty
+    ui_buf_reset
+    UI_BUF_HOLD=1
     for ((i=0; i<list_h; i++)); do
       row=$((list_top + i))
       if (( i < ${#PAGE_SHOW[@]} )); then
@@ -647,28 +653,37 @@ search_folder_browser() {
         show="${blank_row}"
       fi
       if (( scroll + i == sel )); then sty="${UI_SEL}"; else sty="${UI_PANEL}"; fi
-      printf '\e[%d;%dH%s%s%s' "${row}" $((mx + 3)) "${sty}" "${show}" "${UI_RST}"
+      ui_goto "${row}" $((mx + 3))
+      UI_BUF+="${sty}${show}${UI_RST}"
     done
     ui_draw_scrollbar $((mx + mw - 3)) "${list_top}" "${list_h}" "${total}" "${list_h}" "${scroll}"
     _fb_footer
+    UI_BUF_HOLD=0
+    ui_buf_flush
   }
 
   # Same page: only old+new selection rows — no disk, no subshells
   _fb_paint_sel_only() {
     local pi row show
+    ui_buf_reset
+    UI_BUF_HOLD=1
     if (( prev_sel >= scroll && prev_sel < scroll + list_h )); then
       pi=$((prev_sel - scroll))
       row=$((list_top + pi))
       if (( pi < ${#PAGE_SHOW[@]} )); then show="${PAGE_SHOW[pi]}"; else show="${blank_row}"; fi
-      printf '\e[%d;%dH%s%s%s' "${row}" $((mx + 3)) "${UI_PANEL}" "${show}" "${UI_RST}"
+      ui_goto "${row}" $((mx + 3))
+      UI_BUF+="${UI_PANEL}${show}${UI_RST}"
     fi
     if (( sel >= scroll && sel < scroll + list_h )); then
       pi=$((sel - scroll))
       row=$((list_top + pi))
       if (( pi < ${#PAGE_SHOW[@]} )); then show="${PAGE_SHOW[pi]}"; else show="${blank_row}"; fi
-      printf '\e[%d;%dH%s%s%s' "${row}" $((mx + 3)) "${UI_SEL}" "${show}" "${UI_RST}"
+      ui_goto "${row}" $((mx + 3))
+      UI_BUF+="${UI_SEL}${show}${UI_RST}"
     fi
     _fb_footer
+    UI_BUF_HOLD=0
+    ui_buf_flush
   }
 
   while true; do
@@ -712,7 +727,8 @@ search_folder_browser() {
       if (( browse_marquee_sel >= scroll && browse_marquee_sel < scroll + list_h )); then
         local _mpi=$((browse_marquee_sel - scroll))
         if (( _mpi < ${#PAGE_DISP[@]} )); then
-          PAGE_SHOW[_mpi]="$(search_browse_row_text "${PAGE_DISP[_mpi]}" "${PAGE_SIZE[_mpi]}" "${text_w}")"
+          _search_browse_row_var _brow "${PAGE_DISP[_mpi]}" "${PAGE_SIZE[_mpi]}" "${text_w}"
+          PAGE_SHOW[_mpi]="${_brow}"
         fi
       fi
       browse_marquee_sel=-1
@@ -740,7 +756,8 @@ search_folder_browser() {
             else
               browse_marquee_off=$((browse_marquee_off + 1))
             fi
-            PAGE_SHOW[_pi]="$(search_browse_row_text "${PAGE_DISP[_pi]}" "${PAGE_SIZE[_pi]}" "${text_w}" "${browse_marquee_off}")"
+            _search_browse_row_var _brow "${PAGE_DISP[_pi]}" "${PAGE_SIZE[_pi]}" "${text_w}" "${browse_marquee_off}"
+            PAGE_SHOW[_pi]="${_brow}"
             printf '\e[%d;%dH%s%s%s' $((list_top + _pi)) $((mx + 3)) \
               "${UI_SEL}" "${PAGE_SHOW[_pi]}" "${UI_RST}"
           fi
@@ -807,13 +824,15 @@ search_collect_tops() {
 
 # One-line browse row: filename (tail kept on overflow) + right-aligned size.
 # Padded to text_w so selection repaint covers the whole row.
-search_browse_row_text() {
-  local disp="$1" size="$2" text_w="$3" off="${4:-}"
-  local name_w=0 size_w=9 raw show sz sz_col loop dbl
-  (( text_w < 16 )) && {
-    printf '%-*.*s' "${text_w}" "${text_w}" "$(ui_fit_path "${text_w}" " ${disp}")"
+# Var variant avoids a subshell per row (and per marquee tick).
+_search_browse_row_var() {
+  local dst="$1" disp="$2" size="$3" text_w="$4" off="${5:-}"
+  local name_w=0 size_w=9 raw show sz sz_col loop dbl fit
+  if (( text_w < 16 )); then
+    ui_fit_path_var fit "${text_w}" " ${disp}"
+    printf -v "${dst}" '%-*.*s' "${text_w}" "${text_w}" "${fit}"
     return 0
-  }
+  fi
   name_w=$(( text_w - size_w - 1 ))
   raw=" ${disp}"
   if [[ -n "${off}" ]] && (( ${#raw} > name_w )); then
@@ -831,9 +850,13 @@ search_browse_row_text() {
   else
     printf -v show '%-*s' "${name_w}" "${raw}"
   fi
-  sz="$(ui_fmt_bytes "${size}")"
+  ui_fmt_bytes_var sz "${size}"
   printf -v sz_col '%*s' "${size_w}" "${sz}"
-  printf '%s %s' "${show}" "${sz_col}"
+  printf -v "${dst}" '%s %s' "${show}" "${sz_col}"
+}
+search_browse_row_text() {
+  local _v; _search_browse_row_var _v "$@"
+  printf '%s' "${_v}"
 }
 
 # Message shown inside the list panel when there are no rows to display.

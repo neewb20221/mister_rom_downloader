@@ -14,10 +14,15 @@ SP_DF_SIZE=0
 SP_DF_PCT=0
 
 space_df_refresh() {
-  local size=0 used=0 pct=0 raw_pct=""
-  # df -k: 1=fs 2=1K-blocks 3=Used 4=Avail 5=Use%
-  read -r size used raw_pct < <(df -k "${SP_ROOT}" 2>/dev/null | awk 'NR==2 { print $2, $3, $5 }') || true
-  pct="${raw_pct%%%}"
+  local _fs size=0 used=0 _avail raw_pct="" _rest
+  # df -k: 1=fs 2=1K-blocks 3=Used 4=Avail 5=Use%; parse in bash (no awk fork)
+  while read -r _fs size used _avail raw_pct _rest; do
+    if [[ "${size}" =~ ^[0-9]+$ && "${used}" =~ ^[0-9]+$ ]]; then
+      [[ "${size}" -gt 0 ]] && break
+    fi
+    size=0; used=0; raw_pct=""
+  done < <(df -k "${SP_ROOT}" 2>/dev/null || true)
+  local pct="${raw_pct%%%}"
   [[ "${size}" =~ ^[0-9]+$ ]] || size=0
   [[ "${used}" =~ ^[0-9]+$ ]] || used=0
   [[ "${pct}" =~ ^[0-9]+$ ]] || pct=0
@@ -56,9 +61,9 @@ space_delete_warn() {
   return 1
 }
 
-space_bar() {
-  local bytes="$1" total="$2" width="${3:-22}"
-  local filled i bar=""
+space_bar_var() {
+  local dst="$1" bytes="$2" total="$3" width="${4:-22}"
+  local filled i _bar=""
   (( width < 4 )) && width=4
   (( total < 1 )) && total=1
   (( bytes < 0 )) && bytes=0
@@ -66,18 +71,27 @@ space_bar() {
   (( filled > width )) && filled="${width}"
   (( filled < 0 )) && filled=0
   for ((i=0; i<width; i++)); do
-    if (( i < filled )); then bar+="${UI_BAR_ON}"; else bar+="${UI_BAR_OFF}"; fi
+    if (( i < filled )); then _bar+="${UI_BAR_ON}"; else _bar+="${UI_BAR_OFF}"; fi
   done
-  printf '%s' "${bar}"
+  printf -v "${dst}" '%s' "${_bar}"
+}
+space_bar() {
+  local _v; space_bar_var _v "$1" "$2" "${3:-22}"
+  printf '%s' "${_v}"
 }
 
+space_pct_var() {
+  local dst="$1" bytes="$2" total="$3" p=0
+  if (( total >= 1 )); then
+    p=$(( bytes * 100 / total ))
+    (( p > 100 )) && p=100
+    (( p < 0 )) && p=0
+  fi
+  printf -v "${dst}" '%d' "${p}"
+}
 space_pct() {
-  local bytes="$1" total="$2" p
-  (( total < 1 )) && { printf '0'; return 0; }
-  p=$(( bytes * 100 / total ))
-  (( p > 100 )) && p=100
-  (( p < 0 )) && p=0
-  printf '%d' "${p}"
+  local _v; space_pct_var _v "$1" "$2"
+  printf '%s' "${_v}"
 }
 
 # Scan immediate children of dir into SP_* (sorted by size desc).
@@ -164,33 +178,42 @@ space_scan_dir() {
   return 0
 }
 
-space_breadcrumb() {
-  local p="${SP_PARENT}" root="${SP_ROOT%/}" rel
+space_breadcrumb_var() {
+  local dst="$1" p="${SP_PARENT}" root="${SP_ROOT%/}" rel out
   if [[ "${p}" == "${root}" ]]; then
-    printf 'fat'
+    printf -v "${dst}" 'fat'
     return 0
   fi
   rel="${p#"${root}"/}"
   if [[ "${rel}" == "${p}" ]]; then
-    printf '%s' "${p}"
+    printf -v "${dst}" '%s' "${p}"
     return 0
   fi
-  printf 'fat / %s' "$(printf '%s' "${rel}" | sed 's|/| / |g')"
+  printf -v out 'fat / %s' "${rel//\// / }"
+  printf -v "${dst}" '%s' "${out}"
+}
+space_breadcrumb() {
+  local _v; space_breadcrumb_var _v
+  printf '%s' "${_v}"
 }
 
-space_row_text() {
-  local i="$1" text_w="$2" bar_w=18
+# Pure-bash row builder: sets caller var (no subshell per visible row).
+space_row_var() {
+  local dst="$1" i="$2" text_w="$3" bar_w=18
   local bytes pct bar sz name suffix pad_name prefix prefix_len name_w
-  (( i < 0 || i >= ${#SP_NAME[@]} )) && { printf '%*s' "${text_w}" ''; return 0; }
+  if (( i < 0 || i >= ${#SP_NAME[@]} )); then
+    printf -v "${dst}" '%*s' "${text_w}" ''
+    return 0
+  fi
   bytes="${SP_BYTES[i]}"
-  pct="$(space_pct "${bytes}" "${SP_TOTAL}")"
-  bar="$(space_bar "${bytes}" "${SP_TOTAL}" "${bar_w}")"
+  space_pct_var pct "${bytes}" "${SP_TOTAL}"
+  space_bar_var bar "${bytes}" "${SP_TOTAL}" "${bar_w}"
   if (( bytes < 1024 )); then
     sz="${bytes}B"
   elif (( bytes < 1048576 )); then
     sz="$(( bytes / 1024 ))K"
   else
-    sz="$(ui_fmt_bytes "${bytes}")"
+    ui_fmt_bytes_var sz "${bytes}"
   fi
   name="${SP_NAME[i]}"
   suffix=""
@@ -209,16 +232,24 @@ space_row_text() {
       pad_name="${pad_name:$((${#pad_name} - name_w))}"
     fi
   fi
-  printf '%s%s' "${prefix}" "${pad_name}"
+  printf -v "${dst}" '%s%s' "${prefix}" "${pad_name}"
+}
+space_row_text() {
+  local _v; space_row_var _v "$1" "$2"
+  printf '%s' "${_v}"
 }
 
 # Footer hint that fits 80 columns and the active input device
-space_hint_footer() {
+space_hint_footer_var() {
   if [[ "${UI_INPUT_MODE}" == "pad" ]]; then
-    printf '%s' "D-Pad Move  A=Open  L/R=Buttons  B=Up/Exit"
+    printf -v "$1" '%s' "D-Pad Move  A=Open  L/R=Buttons  B=Up/Exit"
   else
-    printf '%s' "Up/Down Move  Enter=Open  Del=Delete  R=Rescan  Esc=Up/Exit"
+    printf -v "$1" '%s' "Up/Down Move  Enter=Open  Del=Delete  R=Rescan  Esc=Up/Exit"
   fi
+}
+space_hint_footer() {
+  local _v; space_hint_footer_var _v
+  printf '%s' "${_v}"
 }
 
 # Delete selected entry. Return 0 deleted, 1 cancelled/blocked, 2 rm cancelled mid-flight.
@@ -271,7 +302,7 @@ space_delete_selected() {
 }
 
 space_analyzer_ui() {
-  local sel=0 scroll=0 key need_full=1 dirty=1 n=0
+  local sel=0 scroll=0 key need_full=1 dirty=1 n=0 need_header=1
   local mx my mw mh list_top list_h text_w i row
   local prev_sel=-1 prev_scroll=-1
   local -a BTN_HOTS=("R" "D")
@@ -281,6 +312,7 @@ space_analyzer_ui() {
   local prev_focus="" prev_bsel=-1
   local scan_rc=0 hdr bar_sd tip crumb del_label
   local root="${SP_ROOT%/}"
+  local _srow _sp_pad _fit _df_used _df_size _sp_hint _tip_fit
 
   [[ -d "${root}" ]] || {
     ui_msgbox "Space Analyzer" "SD root not found:"$'\n'"${root}"
@@ -310,6 +342,8 @@ space_analyzer_ui() {
     if [[ "${UI_NEED_REPAINT}" == "1" ]]; then
       UI_NEED_REPAINT=0
       dirty=1
+      need_header=1
+      ui_vp_reset
       prev_focus=""
       prev_sel=-1
       prev_bsel=-1
@@ -317,13 +351,18 @@ space_analyzer_ui() {
     if ui_check_resize; then need_full=1; fi
 
     if (( need_full )); then
+      local _hint _footer
       ui_paint_desktop
-      ui_chrome "$(app_title_ver)" \
-        "$(ui_fit $((UI_COLS - 8)) "$(space_hint_footer)")"
+      space_hint_footer_var _hint
+      ui_fit_var _footer $((UI_COLS - 8)) "${_hint}"
+      ui_chrome "$(app_title_ver)" "${_footer}"
       ui_list_panel_geom 2
       mw="${UI_PW}"; mh="${UI_PH}"; mx="${UI_PX}"; my="${UI_PY}"
       ui_box "${mx}" "${my}" "${mw}" "${mh}" "Space Analyzer"
+      # Box fill overwrites the list interior; drop cached rows so rebuild repaints them.
+      ui_vp_reset
       need_full=0
+      need_header=1
       dirty=1
       prev_sel=-1
       prev_scroll=-1
@@ -346,57 +385,75 @@ space_analyzer_ui() {
       ui_list_snap_page sel scroll "${list_h}" "${n}"
     fi
 
-    # Header: SD usage + breadcrumb
-    space_df_refresh
-    bar_sd="$(space_bar "${SP_DF_USED}" "${SP_DF_SIZE}" 16)"
-    hdr="SD [${bar_sd}] ${SP_DF_PCT}%  $(ui_fmt_bytes "${SP_DF_USED}") / $(ui_fmt_bytes "${SP_DF_SIZE}")"
-    crumb="$(space_breadcrumb)"
-    printf '\e[%d;%dH%s%-*.*s%s' $((my + 1)) $((mx + 2)) \
-      "${UI_MUTED}" $((mw - 4)) $((mw - 4)) "$(ui_fit $((mw - 4)) "${hdr}")" "${UI_RST}"
-    printf '\e[%d;%dH%s%-*.*s%s' $((my + 2)) $((mx + 2)) \
-      "${UI_PANEL}" $((mw - 4)) $((mw - 4)) "$(ui_fit $((mw - 4)) "${crumb}")" "${UI_RST}"
+    # Header: SD usage + breadcrumb (repaint only when directory/scan changes)
+    if (( need_header )); then
+      space_bar_var bar_sd "${SP_DF_USED}" "${SP_DF_SIZE}" 16
+      ui_fmt_bytes_var _df_used "${SP_DF_USED}"
+      ui_fmt_bytes_var _df_size "${SP_DF_SIZE}"
+      hdr="SD [${bar_sd}] ${SP_DF_PCT}%  ${_df_used} / ${_df_size}"
+      space_breadcrumb_var crumb
+      ui_fit_var _fit $((mw - 4)) "${hdr}"
+      ui_buf_reset
+      ui_goto $((my + 1)) $((mx + 2))
+      printf -v _sp_pad '%-*s' $((mw - 4)) "${_fit}"
+      UI_BUF+="${UI_MUTED}${_sp_pad}${UI_RST}"
+      ui_fit_var _fit $((mw - 4)) "${crumb}"
+      ui_goto $((my + 2)) $((mx + 2))
+      printf -v _sp_pad '%-*s' $((mw - 4)) "${_fit}"
+      UI_BUF+="${UI_PANEL}${_sp_pad}${UI_RST}"
+      ui_buf_flush
+      need_header=0
+    fi
 
     if (( dirty )); then
-      local dim=0 line sty
+      local dim=0 sty
       [[ "${focus}" != "list" ]] && dim=1
       if (( prev_scroll == scroll && prev_sel >= 0 && n > 0 )); then
+        ui_buf_reset
+        UI_BUF_HOLD=1
         if (( prev_sel >= scroll && prev_sel < scroll + list_h )); then
+          space_row_var _srow "${prev_sel}" "${text_w}"
+          printf -v _sp_pad '%-*s' "${text_w}" "${_srow}"
+          _sp_pad="${_sp_pad:0:text_w}"
           row=$((list_top + prev_sel - scroll))
-          line="$(space_row_text "${prev_sel}" "${text_w}")"
-          line="$(ui_fit "${text_w}" "${line}")"
-          printf '\e[%d;%dH%s%-*.*s%s' "${row}" $((mx + 3)) \
-            "${UI_PANEL}" "${text_w}" "${text_w}" "${line}" "${UI_RST}"
+          ui_vp_put $((prev_sel - scroll)) "${row}" $((mx + 3)) "${UI_PANEL}${_sp_pad}${UI_RST}"
         fi
         if (( sel >= scroll && sel < scroll + list_h )); then
-          row=$((list_top + sel - scroll))
-          line="$(space_row_text "${sel}" "${text_w}")"
-          line="$(ui_fit "${text_w}" "${line}")"
+          space_row_var _srow "${sel}" "${text_w}"
+          printf -v _sp_pad '%-*s' "${text_w}" "${_srow}"
+          _sp_pad="${_sp_pad:0:text_w}"
           if (( dim )); then sty="${UI_DIMSEL}"; else sty="${UI_SEL}"; fi
-          printf '\e[%d;%dH%s%-*.*s%s' "${row}" $((mx + 3)) \
-            "${sty}" "${text_w}" "${text_w}" "${line}" "${UI_RST}"
+          row=$((list_top + sel - scroll))
+          ui_vp_put $((sel - scroll)) "${row}" $((mx + 3)) "${sty}${_sp_pad}${UI_RST}"
         fi
+        UI_BUF_HOLD=0
+        ui_vp_flush
       else
+        ui_vp_begin "${list_top}" "${list_h}" $((mx + 3)) "${text_w}"
+        UI_BUF_HOLD=1
         for ((i=0; i<list_h; i++)); do
           row=$((list_top + i))
           if (( n < 1 && i == 0 )); then
-            printf '\e[%d;%dH%s%-*.*s%s' "${row}" $((mx + 3)) \
-              "${UI_MUTED}" "${text_w}" "${text_w}" "$(ui_fit "${text_w}" "(empty)")" "${UI_RST}"
+            ui_fit_var _fit "${text_w}" "(empty)"
+            printf -v _sp_pad '%-*s' "${text_w}" "${_fit}"
+            ui_vp_put 0 "${row}" $((mx + 3)) "${UI_MUTED}${_sp_pad}${UI_RST}"
           elif (( scroll + i < n )); then
-            line="$(space_row_text $((scroll + i)) "${text_w}")"
-            line="$(ui_fit "${text_w}" "${line}")"
+            space_row_var _srow $((scroll + i)) "${text_w}"
+            printf -v _sp_pad '%-*s' "${text_w}" "${_srow}"
             if (( scroll + i == sel )); then
               if (( dim )); then sty="${UI_DIMSEL}"; else sty="${UI_SEL}"; fi
             else
               sty="${UI_PANEL}"
             fi
-            printf '\e[%d;%dH%s%-*.*s%s' "${row}" $((mx + 3)) \
-              "${sty}" "${text_w}" "${text_w}" "${line}" "${UI_RST}"
+            ui_vp_put "${i}" "${row}" $((mx + 3)) "${sty}${_sp_pad}${UI_RST}"
           else
-            printf '\e[%d;%dH%s%*s%s' "${row}" $((mx + 3)) \
-              "${UI_PANEL}" "${text_w}" '' "${UI_RST}"
+            printf -v _sp_pad '%*s' "${text_w}" ''
+            ui_vp_put "${i}" "${row}" $((mx + 3)) "${UI_PANEL}${_sp_pad}${UI_RST}"
           fi
         done
         ui_draw_scrollbar $((mx + mw - 3)) "${list_top}" "${list_h}" "${n}" "${list_h}" "${scroll}"
+        UI_BUF_HOLD=0
+        ui_vp_flush
       fi
       dirty=0
       prev_sel="${sel}"
@@ -411,23 +468,32 @@ space_analyzer_ui() {
         (( bsel == 0 )) && s0=1
         (( bsel == 1 )) && s1=1
       fi
+      ui_fmt_bytes_var _df_used "${SP_TOTAL}"
+      if [[ "${SP_PARENT}" == "${root}" ]]; then
+        tip="Here: ${_df_used}  Items:${n}  Esc=Exit"
+      else
+        tip="Here: ${_df_used}  Items:${n}  Esc=Up"
+      fi
+      ui_fit_var _tip_fit $((mw - 4)) "${tip}"
+      ui_buf_reset
+      UI_BUF_HOLD=1
       ui_draw_item_row "${bx}" "${bx}" "${btn_row}" "${BTN_W[0]}" 0 \
         "${BTN_HOTS[0]}" "${BTN_LABELS[0]}" "" "${s0}"
       ui_draw_item_row $((bx + 12)) $((bx + 12)) "${btn_row}" "${BTN_W[1]}" 0 \
         "${BTN_HOTS[1]}" "${BTN_LABELS[1]}" "" "${s1}"
-      if [[ "${SP_PARENT}" == "${root}" ]]; then
-        tip="Here: $(ui_fmt_bytes "${SP_TOTAL}")  Items:${n}  Esc=Exit"
-      else
-        tip="Here: $(ui_fmt_bytes "${SP_TOTAL}")  Items:${n}  Esc=Up"
-      fi
-      printf '\e[%d;%dH%s%-*.*s%s' $((my + mh - 2)) $((mx + 2)) \
-        "${UI_MUTED}" $((mw - 4)) $((mw - 4)) "$(ui_fit $((mw - 4)) "${tip}")" "${UI_RST}"
+      ui_goto $((my + mh - 2)) $((mx + 2))
+      printf -v _sp_pad '%-*s' $((mw - 4)) "${_tip_fit}"
+      UI_BUF+="${UI_MUTED}${_sp_pad}${UI_RST}"
+      UI_BUF_HOLD=0
+      ui_buf_flush
       prev_focus="${focus}"
       prev_bsel="${bsel}"
     fi
 
     if ui_hints_need_refresh; then
-      ui_chrome_footer "$(ui_fit $((UI_COLS - 8)) "$(space_hint_footer)")"
+      space_hint_footer_var _sp_hint
+      ui_fit_var _fit $((UI_COLS - 8)) "${_sp_hint}"
+      ui_chrome_footer "${_fit}"
       ui_hints_ack
     fi
 

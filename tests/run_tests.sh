@@ -373,6 +373,34 @@ assert_eq "ui_spaces_var pads" "${SP_OUT}" "    "
 HL_OUT="$(UI_H='#'; ui_hline_var H_OUT 3; printf '%s' "${H_OUT}")"
 assert_eq "ui_hline_var repeats glyph" "${HL_OUT}" "###"
 
+ui_fmt_bytes_var FMT_OUT 0
+assert_eq "ui_fmt_bytes_var bytes" "${FMT_OUT}" "0 B"
+ui_fmt_bytes_var FMT_OUT 1536
+assert_eq "ui_fmt_bytes_var KiB rounding" "${FMT_OUT}" "1.5 KiB"
+ui_fmt_bytes_var FMT_OUT 1048576
+assert_eq "ui_fmt_bytes_var MiB rounding" "${FMT_OUT}" "1.00 MiB"
+ui_fmt_speed_var FMT_OUT 1048576
+assert_eq "ui_fmt_speed_var MiB" "${FMT_OUT}" "1.00 MiB/s"
+assert_eq "ui_fmt_speed wrapper" "$(ui_fmt_speed 1048576)" "1.00 MiB/s"
+ui_latin_key_var LAT_OUT "A"
+assert_eq "ui_latin_key_var lowers ASCII" "${LAT_OUT}" "a"
+CYR_A=$'\320\260'
+ui_latin_key_var LAT_OUT "${CYR_A}"
+assert_eq "ui_latin_key_var maps RU layout hotkey" "${LAT_OUT}" "f"
+UI_KEY_PUSHBACK="DOWN"; UI_POLL_KEY=""
+if ui_poll_key && [[ "${UI_POLL_KEY}" == "DOWN" && -z "${UI_KEY_PUSHBACK}" ]]; then
+  pass
+else
+  fail "ui_poll_key consumes one-slot pushback"
+fi
+SP_ROOT="/media/fat"
+SP_PARENT="/media/fat/games/NES"
+space_breadcrumb_var BC_OUT
+assert_eq "space breadcrumb no-fork" "${BC_OUT}" "fat / games / NES"
+SP_PARENT="/media/fat"
+space_breadcrumb_var BC_OUT
+assert_eq "space breadcrumb root" "${BC_OUT}" "fat"
+
 # Entering a menu over an existing desktop must still request a full paint
 # (soft-drawing leaves remnants when panel geometry differs).
 MENU_PAINT="$(
