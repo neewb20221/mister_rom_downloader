@@ -5,7 +5,8 @@ set -uo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 SP_ROOT="${MISTER_ROOT:-/media/fat}"
-declare -a SP_NAME=() SP_PATH=() SP_BYTES=() SP_ISDIR=()
+# -g keeps arrays global when the lib is lazy-loaded via require_lib.
+declare -ga SP_NAME=() SP_PATH=() SP_BYTES=() SP_ISDIR=()
 SP_PARENT=""
 SP_TOTAL=0
 SP_DF_USED=0
@@ -297,11 +298,9 @@ space_analyzer_ui() {
     return 1
   fi
 
-  if [[ "${UI_DESKTOP_READY:-0}" == "1" && "${UI_NEED_DESKTOP}" != "1" ]]; then
-    need_full=0
-    dirty=1
-    UI_NEED_REPAINT=1
-  fi
+  # Full repaint on entry (previous screen/panel may have different geometry)
+  UI_NEED_DESKTOP=0
+  UI_NEED_REPAINT=0
 
   while true; do
     if [[ "${UI_NEED_DESKTOP}" == "1" ]]; then

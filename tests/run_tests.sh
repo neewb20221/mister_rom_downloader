@@ -363,6 +363,39 @@ assert_eq "space hint fits 80 cols (keyboard)" \
 assert_eq "space hint fits 80 cols (pad)" \
   "$(UI_INPUT_MODE=pad; H="$(space_hint_footer)"; (( ${#H} <= 72 )) && printf ok || printf '%s' "${#H}")" "ok"
 
+# --- 12. Repaint / no-fork UI helpers ---------------------------------------
+ui_fit_var FIT_OUT 5 "abcdef"
+assert_eq "ui_fit_var truncates with ellipsis" "${FIT_OUT}" "ab..."
+ui_fit_var FIT_OUT 5 "abc"
+assert_eq "ui_fit_var keeps short string" "${FIT_OUT}" "abc"
+ui_spaces_var SP_OUT 4
+assert_eq "ui_spaces_var pads" "${SP_OUT}" "    "
+HL_OUT="$(UI_H='#'; ui_hline_var H_OUT 3; printf '%s' "${H_OUT}")"
+assert_eq "ui_hline_var repeats glyph" "${HL_OUT}" "###"
+
+# Entering a menu over an existing desktop must still request a full paint
+# (soft-drawing leaves remnants when panel geometry differs).
+MENU_PAINT="$(
+  (
+    UI_DESKTOP_READY=1; UI_NEED_DESKTOP=0; UI_NEED_REPAINT=0
+    UI_COLS=80; UI_ROWS=24; UI_INPUT_MODE=keyboard; UI_BUF=""
+    ui_paint_desktop() { printf 'P'; }
+    ui_chrome() { :; }
+    ui_box() { :; }
+    ui_draw_item_row() { :; }
+    ui_buf_reset() { :; }
+    ui_buf_flush() { :; }
+    ui_check_resize() { return 1; }
+    ui_read_key() { printf 'ESC'; }
+    ui_hints_need_refresh() { return 1; }
+    ui_hints_ack() { :; }
+    ui_hint_nav() { printf 'nav'; }
+    ui_fit_var() { printf -v "$1" '%s' "${3:-}"; }
+    ui_setup_menu "H" "F" "T" "A|Alpha|x"
+  )
+)"
+assert_eq "menu entry forces full repaint" "${MENU_PAINT}" "P"
+
 # --- Summary ----------------------------------------------------------------
 printf 'tests: %d passed, %d failed\n' "${PASS}" "${FAIL}"
 (( FAIL == 0 ))

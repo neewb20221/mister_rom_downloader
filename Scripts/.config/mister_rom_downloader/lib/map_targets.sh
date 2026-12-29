@@ -133,7 +133,8 @@ _dat_index_paths() {
 
 # In-process readiness cache for this shell (subshell lookups start empty, so
 # a DAT changed between top-level calls is still detected via the stamp file).
-declare -A _DAT_IDX_CACHE=()
+# -g keeps the array global when the lib is lazy-loaded via require_lib.
+declare -gA _DAT_IDX_CACHE=()
 _dat_index_invalidate() {
   _DAT_IDX_CACHE=()
 }

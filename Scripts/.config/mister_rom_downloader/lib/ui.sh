@@ -55,7 +55,7 @@ UI_HINT_MODE=""            # last painted hint mode
 UI_DESK_LINE=""
 UI_DESK_LINE_COLS=0
 # Viewport line-diff cache: skip rewrite when payload unchanged
-declare -a UI_VP_LINE=()
+declare -ga UI_VP_LINE=()
 UI_VP_Y=0
 UI_VP_H=0
 UI_VP_X=0
@@ -227,12 +227,39 @@ ui_idle_resize_tick() {
   return 1
 }
 
-ui_goto() { UI_BUF+="$(printf '\e[%d;%dH' "$1" "$2")"; }
+ui_goto() { printf -v _UI_GOTO '\e[%d;%dH' "$1" "$2"; UI_BUF+="${_UI_GOTO}"; }
 # Fast pad: one printf, no per-char loop
 ui_spaces() {
   local n="$1"
   (( n > 0 )) || return 0
   printf '%*s' "${n}" ''
+}
+# No-fork variants: store result in VAR (avoids $(...) subshell per call).
+ui_spaces_var() {
+  local _n="$2"
+  if (( _n > 0 )); then printf -v "$1" '%*s' "${_n}" ''; else printf -v "$1" ''; fi
+}
+ui_hline_var() {
+  local _n="$2" _o=""
+  if (( _n > 0 )); then
+    printf -v _o '%*s' "${_n}" ''
+    printf -v "$1" '%s' "${_o// /${UI_H}}"
+  else
+    printf -v "$1" ''
+  fi
+}
+ui_fit_var() {
+  local _m="$2" _s="${3:-}"
+  if (( _m < 1 )); then printf -v "$1" ''; return 0; fi
+  if (( ${#_s} > _m )); then
+    if (( _m > 3 )); then
+      printf -v "$1" '%s...' "${_s:0:$((_m-3))}"
+    else
+      printf -v "$1" '%s' "${_s:0:_m}"
+    fi
+  else
+    printf -v "$1" '%s' "${_s}"
+  fi
 }
 
 # Invalidate viewport diff cache (call on full panel rebuild / resize / filter)
@@ -683,26 +710,28 @@ ui_paint_desktop() {
 
 ui_box() {
   local x="$1" y="$2" w="$3" h="$4" title="${5:-}"
-  local i inner tpad tlen fill topbot
+  local i inner tpad tlen fill topbot _h1 _h2
   inner=$((w - 2))
-  fill="$(ui_spaces "${w}")"
-  topbot="$(ui_hline "${inner}")"
+  ui_spaces_var fill "${w}"
+  ui_hline_var topbot "${inner}"
   # Keep title inside border
   if [[ -n "${title}" ]] && (( ${#title} + 4 >= inner )); then
-    title="$(ui_fit $((inner - 4)) "${title}")"
+    ui_fit_var title $((inner - 4)) "${title}"
   fi
 
   ui_buf_reset
   # solid black drop shadow (right + bottom)
+  local _shadow="${UI_SHADOW}${fill}"
   for ((i=1; i<=h; i++)); do
     ui_goto $((y+i)) $((x+2))
-    UI_BUF+="${UI_SHADOW}$(ui_spaces "${w}")"
+    UI_BUF+="${_shadow}"
   done
   UI_BUF+="${UI_RST}"
 
+  local _panel="${UI_PANEL}${fill}"
   for ((i=0; i<h; i++)); do
     ui_goto $((y+i)) "${x}"
-    UI_BUF+="${UI_PANEL}${fill}"
+    UI_BUF+="${_panel}"
   done
 
   ui_goto "${y}" "${x}"
@@ -711,7 +740,9 @@ ui_box() {
     tlen=${#title}
     if (( tlen + 4 < inner )); then
       tpad=$(( (inner - tlen - 2) / 2 ))
-      UI_BUF+="$(ui_hline "${tpad}") ${title} $(ui_hline $((inner - tpad - tlen - 2)))"
+      ui_hline_var _h1 "${tpad}"
+      ui_hline_var _h2 $((inner - tpad - tlen - 2))
+      UI_BUF+="${_h1} ${title} ${_h2}"
     else
       UI_BUF+="${topbot}"
     fi
@@ -720,11 +751,12 @@ ui_box() {
   fi
   UI_BUF+="${UI_TR}${UI_RST}"
 
+  local _vl="${UI_BORDER}${UI_V}" _vr="${UI_V}${UI_RST}"
   for ((i=1; i<h-1; i++)); do
     ui_goto $((y+i)) "${x}"
-    UI_BUF+="${UI_BORDER}${UI_V}"
+    UI_BUF+="${_vl}"
     ui_goto $((y+i)) $((x+w-1))
-    UI_BUF+="${UI_V}${UI_RST}"
+    UI_BUF+="${_vr}"
   done
 
   ui_goto $((y+h-1)) "${x}"
@@ -736,7 +768,7 @@ ui_center_text() {
   local y="$1" text="$2" color="${3:-$UI_BORDER}" maxw="${4:-0}"
   local x
   if (( maxw > 0 )); then
-    text="$(ui_fit "${maxw}" "${text}")"
+    ui_fit_var text "${maxw}" "${text}"
   fi
   x=$(( (UI_COLS - ${#text}) / 2 + 1 ))
   (( x < 1 )) && x=1
@@ -939,9 +971,11 @@ ui_draw_item_row() {
   local hot_idx="${10-}"
   local hot_l pre rest pad body j c hot_l_raw
 
+  local _pad=""
   if [[ -z "${hot_idx}" || ! "${hot_idx}" =~ ^[0-9]+$ ]]; then
     hot_idx=""
-    hot_l_raw="$(printf '%s' "${hot:0:1}" | tr 'A-Z' 'a-z')"
+    hot_l_raw="${hot:0:1}"
+    hot_l_raw="${hot_l_raw,,}"
     if [[ -n "${hot_l_raw}" ]]; then
       for ((j=0; j<${#label}; j++)); do
         c="${label:j:1}"
@@ -956,11 +990,12 @@ ui_draw_item_row() {
   (( hot_idx >= ${#label} )) && hot_idx=0
 
   pre="${label:0:${hot_idx}}"
-  hot_l="$(printf '%s' "${label:${hot_idx}:1}" | tr 'a-z' 'A-Z')"
+  hot_l="${label:${hot_idx}:1}"
+  hot_l="${hot_l^^}"
   rest="${label:$((hot_idx + 1))}"
   body="${pre}${hot_l}${rest}"
   if (( ${#body} > btn_w - 4 )); then
-    body="$(ui_fit $((btn_w - 4)) "${body}")"
+    ui_fit_var body $((btn_w - 4)) "${body}"
     # After fit, keep highlight on first char if index was cut away
     if (( hot_idx >= ${#body} )); then
       pre=""
@@ -974,6 +1009,7 @@ ui_draw_item_row() {
   fi
   pad=$(( btn_w - 4 - ${#pre} - ${#hot_l} - ${#rest} ))
   (( pad < 0 )) && pad=0
+  ui_spaces_var _pad "${pad}"
 
   if [[ "${UI_BUF_HOLD:-0}" != "1" ]]; then
     ui_buf_reset
@@ -981,16 +1017,16 @@ ui_draw_item_row() {
   ui_goto "${row}" "${bx}"
   if [[ "${selected}" == "1" ]]; then
     UI_BUF+="${UI_SEL}${UI_AL} ${UI_SEL}${pre}${UI_SEL_HOT}${hot_l}${UI_SEL}${rest}"
-    UI_BUF+="$(ui_spaces "${pad}")"
+    UI_BUF+="${_pad}"
     UI_BUF+=" ${UI_AR}${UI_RST}"
   else
     UI_BUF+="${UI_BTN}  ${UI_BTN}${pre}${UI_BTN_HOT}${hot_l}${UI_BTN}${rest}"
-    UI_BUF+="$(ui_spaces "${pad}")"
+    UI_BUF+="${_pad}"
     UI_BUF+="  ${UI_RST}"
   fi
 
   if [[ -n "${value}" || "${val_w}" -gt 0 ]]; then
-    local vshow vw=$((val_w - 2)) off loop d
+    local vshow="" vw=$((val_w - 2)) off loop d
     (( vw < 1 )) && vw=1
     if [[ "${selected}" == "1" ]] && (( ${#value} > vw )); then
       loop="${value}   "
@@ -998,9 +1034,9 @@ ui_draw_item_row() {
       d="${loop}${loop}"
       vshow="${d:${off}:${vw}}"
     elif (( ${#value} > vw )); then
-      vshow="$(ui_fit "${vw}" "${value}")"
+      ui_fit_var vshow "${vw}" "${value}"
     else
-      vshow="$(printf '%-*s' "${vw}" "${value}")"
+      printf -v vshow '%-*s' "${vw}" "${value}"
     fi
     ui_goto "${row}" "${vx}"
     UI_BUF+="${UI_PANEL}= ${UI_VALUE}${vshow}${UI_RST}"
@@ -1222,7 +1258,7 @@ ui_setup_menu() {
   shift 3
   local -a items=("$@")
   local n="${#items[@]}"
-  local sel=0 prev=-1 key i need_full=1 soft_enter=0
+  local sel=0 prev=-1 key i need_full=1
   local mx my mw mh btn_w val_w bx vx row
   local -a HOTS=() LABELS=() VALUES=() HOTSL=() HOTIDX=()
   local hot label value
@@ -1239,23 +1275,13 @@ ui_setup_menu() {
   # Prefer 1st letter; on clash within this menu use 2nd/3rd... and highlight that char
   ui_menu_assign_hotkeys "${n}"
 
-  # Re-enter over existing Steel Sky: soft panel (no desktop wipe)
-  if [[ "${UI_NEED_DESKTOP}" == "1" ]]; then
-    UI_NEED_DESKTOP=0
-    UI_NEED_REPAINT=0
-    need_full=1
-  elif [[ "${UI_DESKTOP_READY:-0}" == "1" ]]; then
-    need_full=0
-    soft_enter=1
-    UI_NEED_REPAINT=0
-  fi
+  # Full repaint on entry: a new screen's panel can differ in size/position
+  # from the previous screen, and soft-drawing leaves stale remnants behind.
+  UI_NEED_DESKTOP=0
+  UI_NEED_REPAINT=0
 
   while true; do
     local soft_panel=0
-    if (( soft_enter )); then
-      soft_enter=0
-      soft_panel=1
-    fi
     if [[ "${UI_NEED_DESKTOP}" == "1" ]]; then
       UI_NEED_DESKTOP=0
       UI_NEED_REPAINT=0
@@ -1303,11 +1329,14 @@ ui_setup_menu() {
         row=$((my + 2 + i * 2))
         (( row >= my + mh - 2 )) && break
         ui_draw_item_row "${bx}" "${vx}" "${row}" "${btn_w}" "${val_w}" \
-          "${HOTS[i]}" "${LABELS[i]}" "${VALUES[i]}" "$([[ $i -eq $sel ]] && echo 1 || echo 0)" \
+          "${HOTS[i]}" "${LABELS[i]}" "${VALUES[i]}" "$(( i == sel ))" \
           "${HOTIDX[i]}"
       done
       ui_goto $((my + mh - 2)) $((mx + 3))
-      UI_BUF+="${UI_MUTED}$(printf '%-*.*s' $((mw-6)) $((mw-6)) "$(ui_fit $((mw-6)) "$(ui_hint_nav)")")${UI_RST}"
+      local _hint_txt _hint_pad
+      ui_fit_var _hint_txt $((mw-6)) "$(ui_hint_nav)"
+      printf -v _hint_pad '%-*s' $((mw-6)) "${_hint_txt}"
+      UI_BUF+="${UI_MUTED}${_hint_pad}${UI_RST}"
       UI_BUF_HOLD=0
       ui_buf_flush
       prev="${sel}"; need_full=0
@@ -1330,9 +1359,11 @@ ui_setup_menu() {
 
     if ui_hints_need_refresh; then
       # Hint line only ? no chrome/desktop
-      printf '\e[%d;%dH%s%-*.*s%s' $((my+mh-2)) $((mx+3)) \
-        "${UI_MUTED}" $((mw-6)) $((mw-6)) \
-        "$(ui_fit $((mw-6)) "$(ui_hint_nav)")" "${UI_RST}"
+      local _hint_txt _hint_pad
+      ui_fit_var _hint_txt $((mw-6)) "$(ui_hint_nav)"
+      printf -v _hint_pad '%-*s' $((mw-6)) "${_hint_txt}"
+      printf '\e[%d;%dH%s%s%s' $((my+mh-2)) $((mx+3)) \
+        "${UI_MUTED}" "${_hint_pad}" "${UI_RST}"
       ui_hints_ack
     fi
 

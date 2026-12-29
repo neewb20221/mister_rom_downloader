@@ -7,26 +7,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${ROOT}/lib/common.sh"
 # shellcheck source=/dev/null
 source "${ROOT}/lib/ui.sh"
-# shellcheck source=/dev/null
-source "${ROOT}/lib/fetch_meta.sh"
-# shellcheck source=/dev/null
-source "${ROOT}/lib/build_catalog.sh"
-# shellcheck source=/dev/null
-source "${ROOT}/lib/browse.sh"
-# shellcheck source=/dev/null
-source "${ROOT}/lib/map_targets.sh"
-# shellcheck source=/dev/null
-source "${ROOT}/lib/download.sh"
-# shellcheck source=/dev/null
-source "${ROOT}/lib/dat_sources.sh"
-# shellcheck source=/dev/null
-source "${ROOT}/lib/torrent_sources.sh"
-# shellcheck source=/dev/null
-source "${ROOT}/lib/search_ui.sh"
-# shellcheck source=/dev/null
-source "${ROOT}/lib/options.sh"
-# shellcheck source=/dev/null
-source "${ROOT}/lib/space_ui.sh"
+_MRD_LIBS_LOADED="${_MRD_LIBS_LOADED} ui"
+# Feature libs are lazy-loaded by require_lib at menu entry (see common.sh).
 
 pause() { ui_pause; }
 
@@ -106,7 +88,6 @@ main_status_line() {
 
 main_menu() {
   ensure_dirs
-  ensure_dat_sources_conf
 
   local st
   st="$(main_status_line)"
@@ -129,11 +110,11 @@ main_menu() {
   fi
 
   case "${UI_MENU_RESULT}" in
-    0) search_ui || true ;;
-    1) magnet_files_menu || true ;;
-    2) dat_settings_menu || true ;;
-    3) space_analyzer_ui || true ;;
-    4) options_menu || true ;;
+    0) require_lib search_ui || true; search_ui || true ;;
+    1) require_lib search_ui || true; require_lib fetch_meta || true; magnet_files_menu || true ;;
+    2) require_lib dat_sources || true; dat_settings_menu || true ;;
+    3) require_lib space_ui || true; space_analyzer_ui || true ;;
+    4) require_lib options || true; options_menu || true ;;
     5) return 1 ;;
   esac
   return 0

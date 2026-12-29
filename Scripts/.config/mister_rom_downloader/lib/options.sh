@@ -32,6 +32,7 @@ options_clear_torrents_and_db() {
   OPTIONS_REMOVED=0
   options_stop_workers
   ensure_dirs
+  require_lib build_catalog 2>/dev/null || true
 
   shopt -s nullglob
   for f in "${MAGNETS_DIR}"/*; do

@@ -34,6 +34,7 @@ dats_are_empty() {
 }
 
 search_pipeline_meta() {
+  require_lib fetch_meta || true
   update_metadata_and_catalog
 }
 
@@ -61,6 +62,7 @@ search_ensure_data() {
   if dats_are_empty; then
     if ui_yesno "Update DAT Files?" \
       "No DAT files found. Download MiSTer Organize DATs now?"$'\n'"(Needed to match/place ROMs; Search can work without them.)"; then
+      require_lib dat_sources || true
       update_enabled_dats
       case "$?" in
         0|3) ui_msgbox "DAT Files" "Update finished: ${DAT_UPDATE_OK:-0} saved" ;;
@@ -86,13 +88,14 @@ search_ensure_data() {
 }
 
 # SEARCH_EXPANDED[hash]=1 ? open. Children from .tsv / filter cache (not bash strings).
-declare -A SEARCH_EXPANDED=()
-declare -A SEARCH_HASH_LABEL=()
-declare -A SEARCH_HASH_COUNT=()  # hash -> file count (from folders.idx or filter)
-declare -A SEARCH_CHILDREN=()   # small filter blobs only (avoid for huge sets)
-declare -a SEARCH_FOLDER_ORDER=()
-declare -a SEARCH_FILE_HASH=() SEARCH_FILE_IDX=() SEARCH_FILE_SIZE=() SEARCH_FILE_PATH=()
-declare -a SEARCH_VIEW=() SEARCH_VIEW_REF=() SEARCH_VIEW_TOP=()
+# -g keeps globals global when the lib is lazy-loaded via require_lib.
+declare -gA SEARCH_EXPANDED=()
+declare -gA SEARCH_HASH_LABEL=()
+declare -gA SEARCH_HASH_COUNT=()  # hash -> file count (from folders.idx or filter)
+declare -gA SEARCH_CHILDREN=()   # small filter blobs only (avoid for huge sets)
+declare -ga SEARCH_FOLDER_ORDER=()
+declare -ga SEARCH_FILE_HASH=() SEARCH_FILE_IDX=() SEARCH_FILE_SIZE=() SEARCH_FILE_PATH=()
+declare -ga SEARCH_VIEW=() SEARCH_VIEW_REF=() SEARCH_VIEW_TOP=()
 # Non-empty while a Filter query is active ? expand must NOT reload full .tsv
 SEARCH_FILTER_Q=""
 SEARCH_STAT_FOLDERS=0
@@ -851,31 +854,31 @@ search_empty_message() {
 
 # Build padded list-row text (no ANSI).
 # selected=1 + overflow: cyclic marquee (scroll left).
+# Sets _SROW (no fork; called once per visible row on paint).
 _search_row_text() {
   local idx="$1" text_w="$2" selected="${3:-0}"
   local raw loop off d
   if (( idx < 0 || idx >= ${#SEARCH_VIEW[@]} )); then
-    printf '%*s' "${text_w}" ''
+    printf -v _SROW '%*s' "${text_w}" ''
     return 0
   fi
   raw=" ${SEARCH_VIEW[idx]}"
   if (( ${#raw} <= text_w )); then
-    printf '%-*s' "${text_w}" "${raw}"
+    printf -v _SROW '%-*s' "${text_w}" "${raw}"
     return 0
   fi
   if (( selected )); then
     loop="${raw}   "
-    (( ${#loop} < 1 )) && loop="${raw}"
     off=$(( SEARCH_MARQUEE_OFF % ${#loop} ))
     d="${loop}${loop}"
-    printf '%s' "${d:${off}:${text_w}}"
+    printf -v _SROW '%s' "${d:${off}:${text_w}}"
     return 0
   fi
   # Unselected overflow: keep end (filenames) visible
   if (( text_w <= 3 )); then
-    printf '%s' "${raw:$((${#raw} - text_w))}"
+    printf -v _SROW '%s' "${raw:$((${#raw} - text_w))}"
   else
-    printf '...%s' "${raw:$((${#raw} - (text_w - 3)))}"
+    printf -v _SROW '...%s' "${raw:$((${#raw} - (text_w - 3)))}"
   fi
 }
 
@@ -884,7 +887,8 @@ _search_row_text() {
 _search_paint_row() {
   local row="$1" idx="$2" selected="$3" text_w="$4" mx="$5" dim="${6:-0}" vp_idx="${7:--1}"
   local line payload sty
-  line="$(_search_row_text "${idx}" "${text_w}" "${selected}")"
+  _search_row_text "${idx}" "${text_w}" "${selected}"
+  line="${_SROW}"
   if (( selected )); then
     if (( dim )); then sty="${UI_DIMSEL}"; else sty="${UI_SEL}"; fi
   else
@@ -917,6 +921,10 @@ search_download_selected() {
   fi
 
   # Empty target = leave file in work dir for placement prompt
+  require_lib download || true
+  require_lib fetch_meta || true
+  require_lib map_targets || true
+  require_lib dat_sources || true
   download_one_rom "${hash}" "${idx}" "${size}" "${path}" ""
   rc=$?
   case "${rc}" in
@@ -1303,8 +1311,10 @@ search_ui() {
         for ((i=0; i<tree_h; i++)); do
           row=$((tree_top + i))
           if (( visible < 1 && i == 0 )); then
-            ui_vp_put 0 "${row}" $((mx + 3)) \
-              "${UI_MUTED}$(printf '%-*.*s' "${text_w}" "${text_w}" "$(ui_fit "${text_w}" "${empty_msg}")")${UI_RST}"
+            local _em_fit _em_pad
+            ui_fit_var _em_fit "${text_w}" "${empty_msg}"
+            printf -v _em_pad '%-*s' "${text_w}" "${_em_fit}"
+            ui_vp_put 0 "${row}" $((mx + 3)) "${UI_MUTED}${_em_pad}${UI_RST}"
           elif (( scroll + i < visible )); then
             if (( scroll + i == sel )); then
               _search_paint_row "${row}" $((scroll + i)) 1 "${text_w}" "${mx}" "${dim}" "${i}"
@@ -1349,7 +1359,10 @@ search_ui() {
       # Active filter first so a long query is never hidden by truncation
       [[ -n "${query}" ]] && hint="[${query}]  ${hint}"
       ui_goto $((my + mh - 2)) $((mx + 3))
-      UI_BUF+="${UI_MUTED}$(printf '%-*.*s' $((mw-6)) $((mw-6)) "$(ui_fit $((mw-6)) "${hint}")")${UI_RST}"
+      local _hint_fit _hint_pad
+      ui_fit_var _hint_fit $((mw-6)) "${hint}"
+      printf -v _hint_pad '%-*s' $((mw-6)) "${_hint_fit}"
+      UI_BUF+="${UI_MUTED}${_hint_pad}${UI_RST}"
       UI_BUF_HOLD=0
       ui_buf_flush
       prev_focus="${focus}"
@@ -1503,6 +1516,8 @@ search_ui() {
 }
 
 magnet_files_menu() {
+  require_lib fetch_meta || true
+  require_lib torrent_sources || true
   while true; do
     local nmag=0 ntor=0
     shopt -s nullglob

@@ -928,11 +928,10 @@ dat_edit_files_ui() {
   snap_before="$(_dat_flags_snapshot)"
   DAT_EDIT_CHANGED=0
 
+  # Full repaint on entry (previous screen/panel may have different geometry)
   local soft_panel=0
-  if [[ "${UI_DESKTOP_READY:-0}" == "1" && "${UI_NEED_DESKTOP}" != "1" ]]; then
-    need_full=0
-    soft_panel=1
-  fi
+  UI_NEED_DESKTOP=0
+  UI_NEED_REPAINT=0
   while true; do
     if [[ "${UI_NEED_DESKTOP}" == "1" ]]; then
       UI_NEED_DESKTOP=0

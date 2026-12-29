@@ -2,6 +2,13 @@
 # no set -e: callers (TUI) rely on false ((arith)) / cancel paths
 set -uo pipefail
 
+# Include guard: every lib sources common.sh at the top; without this each
+# lib re-ran config.env + subshells, adding ~100ms per lib on MiSTer.
+if [[ -n "${MRD_COMMON_LOADED:-}" ]]; then
+  return 0
+fi
+MRD_COMMON_LOADED=1
+
 _lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "${_lib_dir}/.." && pwd)"
 # shellcheck source=/dev/null
@@ -46,6 +53,21 @@ need_aria2() {
     warn "aria2c not found/executable: ${ARIA2}"
     return 1
   fi
+  return 0
+}
+
+# Lazy-load feature libs on first use (saves ~1s of bash parsing at startup).
+_MRD_LIBS_LOADED=" common"
+require_lib() {
+  local name="$1" file
+  case " ${_MRD_LIBS_LOADED} " in
+    *" ${name} "*) return 0 ;;
+  esac
+  file="${APP_DIR}/lib/${name}.sh"
+  [[ -f "${file}" ]] || return 1
+  # shellcheck source=/dev/null
+  source "${file}" || return 1
+  _MRD_LIBS_LOADED="${_MRD_LIBS_LOADED} ${name}"
   return 0
 }
 

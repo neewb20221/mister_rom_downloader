@@ -11,7 +11,8 @@ ensure_torrent_sources_conf() {
   [[ -f "${TORRENT_SOURCES_CONF}" ]] || : > "${TORRENT_SOURCES_CONF}"
 }
 
-declare -A SRC_EN_MAP=()
+# -g keeps the array global when the lib is lazy-loaded via require_lib.
+declare -gA SRC_EN_MAP=()
 
 load_enabled_map() {
   SRC_EN_MAP=()
@@ -148,10 +149,9 @@ edit_torrent_magnet_files() {
   fi
 
   local snap_before sel=0 scroll=0 key need_full=1 dirty=1
-  # Soft enter if Steel Sky already painted
-  if [[ "${UI_DESKTOP_READY:-0}" == "1" && "${UI_NEED_DESKTOP}" != "1" ]]; then
-    need_full=0
-  fi
+  # Full repaint on entry (previous screen/panel may have different geometry)
+  UI_NEED_DESKTOP=0
+  UI_NEED_REPAINT=0
   local mx my mw mh list_top list_h i row
   local filter="" show_n idx
   local focus="list" bsel=0 nb=3
@@ -264,9 +264,6 @@ edit_torrent_magnet_files() {
     dirty=1; prev_scroll=-1; prev_focus=""; prev_bsel=-1
   }
   local panel_dirty=0
-  if (( need_full == 0 )); then
-    panel_dirty=1
-  fi
   _mark_src_panel_dirty() {
     panel_dirty=1
     dirty=1
